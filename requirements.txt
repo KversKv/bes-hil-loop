@@ -1,0 +1,4 @@
+# Core bes-hil-loop runner, hil_core, and win_lab_bridge use Python 3.9+ stdlib only.
+# Windows-side sibling hardware skills (ppk2-debug, ch9114f-gpio, bes-download) require:
+pyserial>=3.5
+numpy>=1.24

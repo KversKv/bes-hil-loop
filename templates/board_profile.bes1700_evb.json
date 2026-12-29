@@ -1,0 +1,148 @@
+{
+  "schema_version": "1.0",
+  "profile_id": "bes1700_evb_vsys3v8_pwron100ms",
+  "description": "Field-verified BES1700 EVB reference profile (source 3.8V Vsys, active-high 100ms PWRON on D0, reset-less vsys-pwron)",
+  "chip": {
+    "model": "best1700",
+    "family": "best1700",
+    "subsystem": "bth",
+    "rc32k_drift_tolerance_pct": 4.0
+  },
+  "board": {
+    "model": "best1700_evb",
+    "revision": "rev1",
+    "auto_boot_on_vsys": false,
+    "notes": "Applying Vsys 3.8V alone leaves PMU in PMU-OFF (~1-5 uA). Pulse PWRON 100 ms after Vsys stabilizes."
+  },
+  "sdk": {
+    "debug_port_shared_download_value": 1,
+    "default_debug_port": 2,
+    "uart1_iomux_index": null,
+    "build_macros_notes": "CURRENT_TEST=1 sets NOSTD=1, SLEEP_TEST=1, DEBUG_PORT=2. Add DEBUG_PORT=1 ONLY for temporary shared-download-COM debug builds and strip in Stage 5."
+  },
+  "flash": {
+    "programmer": null,
+    "default_pgm_rate": 921600,
+    "allowed_modes": ["vsys-pwron", "vsys-pwron-hold", "ch9114f", "direct"],
+    "default_mode": "vsys-pwron",
+    "allowed_flash_addresses": [],
+    "allow_custom_address_write": false,
+    "allow_erase_sector": false,
+    "allow_erase_chip": false,
+    "allow_efuse_write": false,
+    "allow_nv_cal_erase": false,
+    "partitions": {}
+  },
+  "power": {
+    "topology": "ppk2_source_vsys",
+    "default_mode": "source",
+    "allowed_modes": ["source", "ammeter"],
+    "default_vdd_mv": 3800,
+    "min_vdd_mv": 3000,
+    "max_vdd_mv": 4350,
+    "max_continuous_power_on_s": 600,
+    "abnormal_current_ma": 500.0,
+    "back_power_risks": [
+      "USB-UART TX pull-up can back-power uA leakage during deep sleep",
+      "CH341 I2C SDA/SCL pull-ups can back-power I/O rail",
+      "PPK2 logic cable VCC reference must match DUT I/O rail"
+    ]
+  },
+  "devices": {
+    "ppk2": {
+      "serial": null,
+      "port": null,
+      "require_serial_match": false
+    },
+    "gpio": {
+      "model": "CH9114F",
+      "serial": null,
+      "port": "auto",
+      "voltage_jumper": "1v8",
+      "require_serial_match": false
+    },
+    "i2c": {
+      "enabled": false,
+      "allowed_devs": ["0x11", "0x31", "0x17", "0x27"],
+      "allow_write": false,
+      "allowed_write_regs": []
+    }
+  },
+  "gpio_control": {
+    "pwron": {
+      "pin": "D0",
+      "active": "high",
+      "default_ms": 100,
+      "min_ms": 20,
+      "max_safe_ms": 200,
+      "hard_max_ms": 500,
+      "release": "hiz",
+      "delay_after_vsys_ms": 200,
+      "capture_delay_after_vsys_ms": 250
+    },
+    "reset": {
+      "wired": false,
+      "pin": "D1",
+      "active": "high",
+      "default_ms": 100,
+      "max_safe_ms": 300,
+      "release": "hiz"
+    },
+    "allowed_output_pins": ["D0"],
+    "safe_release_pins": ["D0", "D1", "D6", "D7"]
+  },
+  "uart": {
+    "download_com": "COM4",
+    "log_mode": "none",
+    "log_com": null,
+    "log_baud": 921600,
+    "log_debug_port": null,
+    "forbid_unconfirmed_com_probe": true
+  },
+  "boot_evidence": {
+    "pmu_off_mean_ma_hint": 0.05,
+    "boot_spike_min_ma": 1.0,
+    "ultra_low_power_fast_sleep": false,
+    "pwron_logic_channel": null,
+    "reset_logic_channel": null,
+    "boot_marker_logic_channel": null,
+    "uart_boot_patterns": ["main_entry", "BES"],
+    "expected_fw_version_pattern": null
+  },
+  "measurement_contract": {
+    "warmup_ms": 500.0,
+    "duration_s": 5.0,
+    "recommended_duration_s": 9.0,
+    "cold_boot_overhead_s": 3.5,
+    "sample_rate_hz": 100000,
+    "steady_state_start_ms": "auto",
+    "auto_skip_cold_boot": true,
+    "steady_state_end_ms": null,
+    "min_complete_cycles": 2,
+    "repeat_count": 1,
+    "max_missing_sample_pct": 0.1,
+    "max_placeholder_hold_ms": 50.0,
+    "saturation_limit_ma": 950.0
+  },
+  "acceptance_contract": {
+    "target_period_ms": 1000.0,
+    "period_tolerance_pct": 4.0,
+    "max_deep_sleep_ma": 0.2,
+    "max_steady_mean_ma": 2.0,
+    "min_active_ma": null,
+    "max_active_ma": null,
+    "max_peak_ma": 100.0,
+    "max_charge_per_cycle_mc": null,
+    "max_energy_per_cycle_mj": null,
+    "require_boot_confirmed": true,
+    "require_clean_build": true,
+    "require_clean_debug_manifest": true,
+    "forbid_mock_data": true
+  },
+  "safety_policy": {
+    "require_stage0_approval": true,
+    "approval_ttl_s": 7200,
+    "heartbeat_timeout_s": 300,
+    "allow_high_risk_ops": false
+  }
+}

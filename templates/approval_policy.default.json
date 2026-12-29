@@ -1,0 +1,32 @@
+{
+  "approval_id": "appr_example_stage0",
+  "run_id": "run_example",
+  "board_profile_id": "bes1700_evb_vsys3v8_pwron100ms",
+  "granted_at": 1700000000,
+  "expires_at": 1999999999,
+  "safety_confirmations": {
+    "pwron_reset_wiring": true,
+    "ppk2_vsys_path": true,
+    "download_debug_ready": true
+  },
+  "allowed_operations": [
+    "doctor",
+    "upload",
+    "flash",
+    "power",
+    "ppk2-capture",
+    "ppk2-window",
+    "serial-peek",
+    "i2c-read"
+  ],
+  "allowed_vdd_min_mv": 3000,
+  "allowed_vdd_max_mv": 4200,
+  "allowed_gpio_pins": ["D0"],
+  "allowed_com_ports": ["COM4"],
+  "allow_custom_flash_addr": false,
+  "allow_i2c_write": false,
+  "allowed_i2c_write_targets": [],
+  "allow_high_risk_ops": [],
+  "bound_ppk2_serial": null,
+  "bound_ch9114f_serial": null
+}
