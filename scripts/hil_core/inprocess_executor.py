@@ -273,6 +273,14 @@ class InProcessSkillExecutor:
     def _exec_ch9114f(self, mod: Any, args: list[str]) -> tuple[int, dict[str, Any]]:
         parser = mod._build_parser()
         ns = parser.parse_args(args)
+        # Apply the same defaults that ch9114f_cli.main() sets after parse_args()
+        # (common parent uses argparse.SUPPRESS so subparsers never overwrite root --port).
+        if not hasattr(ns, "port"):
+            ns.port = "auto"
+        if not hasattr(ns, "mock"):
+            ns.mock = False
+        if not hasattr(ns, "verbose"):
+            ns.verbose = False
         cmd = ns.command
         acquired = self._ch9114f_lock.acquire(timeout=3.0)
         try:
@@ -485,26 +493,45 @@ class InProcessSkillExecutor:
         t0: float,
     ) -> dict[str, Any]:
         """Single-subprocess batch fallback when current interpreter differs from `python_exe`."""
-        helper_code = (
-            "import json, os, sys; "
-            "req = json.loads(sys.stdin.read()); "
-            "sys.path.insert(0, req['scripts_dir']); "
-            "import ppk2_cli as cli, ppk2_runner as runner; "
-            "sdir = runner.resolve_session_dir(req['session'], latest=(req['session'] is None), results_root=req['results_root']); "
-            "ch_list = cli._parse_channel_list(req['channels']); "
-            "items = []; "
-            "for idx, w in enumerate(req['windows']):\n"
-            "  try:\n"
-            "    res = runner.query_window(sdir, start_ms=float(w['start_ms']), end_ms=float(w['end_ms']), "
-            "time_ref=str(w.get('time_ref', req['time_ref'])), buckets=int(w.get('buckets', req['buckets'])), "
-            "channels=ch_list, raw_samples=bool(w.get('raw_samples', req['raw_samples'])), max_raw=int(w.get('max_raw', req['max_raw'])))\n"
-            "    entry = {'index': idx, 'ok': True, **res}\n"
-            "  except Exception as exc:\n"
-            "    entry = {'index': idx, 'ok': False, 'start_ms': w.get('start_ms'), 'end_ms': w.get('end_ms'), 'error': str(exc)}\n"
-            "  if w.get('label') is not None: entry['label'] = str(w['label'])\n"
-            "  items.append(entry)\n"
-            "print(json.dumps({'ok': all(i.get('ok') for i in items), 'session_dir': os.path.abspath(sdir), "
-            "'time_ref': req['time_ref'], 'count': len(items), 'windows': items}, ensure_ascii=False))"
+        helper_code = "\n".join(
+            [
+                "import json, os, sys",
+                "import numpy as np",
+                "req = json.loads(sys.stdin.read())",
+                "sys.path.insert(0, req['scripts_dir'])",
+                "import ppk2_cli as cli, ppk2_runner as runner",
+                "sdir = runner.resolve_session_dir(req['session'], latest=(req['session'] is None), results_root=req['results_root'])",
+                "ch_list = cli._parse_channel_list(req['channels'])",
+                "items = []",
+                "reader = runner.CaptureReader(sdir) if hasattr(runner, 'CaptureReader') else None",
+                "try:",
+                "  for idx, w in enumerate(req['windows']):",
+                "    try:",
+                "      res = runner.query_window(sdir, start_ms=float(w['start_ms']), end_ms=float(w['end_ms']), time_ref=str(w.get('time_ref', req['time_ref'])), buckets=int(w.get('buckets', req['buckets'])), channels=ch_list, raw_samples=bool(w.get('raw_samples', req['raw_samples'])), max_raw=int(w.get('max_raw', req['max_raw'])))",
+                "      if reader is not None and isinstance(res.get('window'), dict) and isinstance(res.get('current'), dict):",
+                "        a = int(res['window'].get('start_index', 0)); b = int(res['window'].get('end_index', 0))",
+                "        if b > a:",
+                "          win_data = reader.read_window(a, b)",
+                "          cur = win_data['current_A']; vi = win_data['valid_I'] & np.isfinite(cur)",
+                "          vals = cur[vi]",
+                "          if vals.size > 0:",
+                "            exact = vals.size <= 2000000",
+                "            sample_vals = vals if exact else vals[::max(1, vals.size // 2000000)]",
+                "            qs = np.percentile(sample_vals * 1000.0, [5, 25, 50, 75, 95, 99])",
+                "            for k, qv in zip(('p5_ma', 'p25_ma', 'median_ma', 'p75_ma', 'p95_ma', 'p99_ma'), qs.tolist()):",
+                "              res['current'][k] = round(qv, 4)",
+                "            res['current']['percentiles_exact'] = exact",
+                "      entry = {'index': idx, 'ok': True, **res}",
+                "    except Exception as exc:",
+                "      entry = {'index': idx, 'ok': False, 'start_ms': w.get('start_ms'), 'end_ms': w.get('end_ms'), 'error': str(exc)}",
+                "    if w.get('label') is not None:",
+                "      entry['label'] = str(w['label'])",
+                "    items.append(entry)",
+                "finally:",
+                "  if reader is not None:",
+                "    reader.close()",
+                "print(json.dumps({'ok': all(i.get('ok') for i in items), 'session_dir': os.path.abspath(sdir), 'time_ref': req['time_ref'], 'count': len(items), 'windows': items}, ensure_ascii=False))",
+            ]
         )
         req_payload = {
             "scripts_dir": str(cli_path.resolve().parent),
@@ -623,6 +650,26 @@ def _slice_one_window(
             )
     edges.sort(key=lambda r: (r["sample_index"], r["channel"]))
 
+    # Compute window percentiles (p5/p25/median/p75/p95/p99) for accurate steady-state distribution analysis
+    valid_vals = cur[vi]
+    percentiles: dict[str, Any] = {
+        "p5_ma": None,
+        "p25_ma": None,
+        "median_ma": None,
+        "p75_ma": None,
+        "p95_ma": None,
+        "p99_ma": None,
+        "percentiles_exact": True,
+    }
+    if valid_vals.size > 0:
+        exact_limit = 2_000_000
+        exact = int(valid_vals.size) <= exact_limit
+        sample_vals = valid_vals if exact else valid_vals[:: max(1, int(valid_vals.size) // exact_limit)]
+        qs = np.percentile(sample_vals * 1000.0, [5, 25, 50, 75, 95, 99])
+        for key, qv in zip(("p5_ma", "p25_ma", "median_ma", "p75_ma", "p95_ma", "p99_ma"), qs.tolist()):
+            percentiles[key] = round(qv, 4)
+        percentiles["percentiles_exact"] = exact
+
     result: dict[str, Any] = {
         "index": idx,
         "ok": True,
@@ -640,6 +687,7 @@ def _slice_one_window(
             "min_ma": runner._round_opt(stats["min"] * 1000.0 if stats["min"] is not None else None),
             "mean_ma": runner._round_opt(stats["avg"] * 1000.0 if stats["avg"] is not None else None),
             "max_ma": runner._round_opt(stats["max"] * 1000.0 if stats["max"] is not None else None),
+            **percentiles,
             "charge_uc": runner._round_opt(stats["q_c"] * 1e6 if stats["q_c"] is not None else None),
             "energy_uj": runner._round_opt(
                 stats["q_c"] * vdd_v * 1e6

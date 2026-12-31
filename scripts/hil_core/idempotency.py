@@ -226,6 +226,19 @@ class OperationLedger:
                     operation_id,
                 ),
             )
+            # Prune old completed/failed/cancelled ledger rows (keep latest 50 + all active/UNKNOWN rows)
+            conn.execute(
+                """
+                DELETE FROM operations
+                WHERE state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
+                  AND operation_id NOT IN (
+                      SELECT operation_id FROM operations
+                      WHERE state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
+                      ORDER BY updated_at DESC, rowid DESC
+                      LIMIT 50
+                  )
+                """
+            )
             conn.execute("COMMIT")
             row = conn.execute(
                 "SELECT * FROM operations WHERE operation_id = ?", (operation_id,)

@@ -127,6 +127,28 @@ class DebugManifestManager:
         atomic_write_json(self.ctx.manifest_file, data)
         self.ctx.update_gate("debug_manifest_clean", data["verified_clean"])
 
+    def _resolve_repo_dir(self, repo_dir: Path | None) -> Path | None:
+        if repo_dir is not None:
+            return Path(repo_dir).expanduser().resolve()
+        if self.ctx.baseline_file.is_file():
+            try:
+                base = json.loads(self.ctx.baseline_file.read_text(encoding="utf-8"))
+                raw_dir = base.get("repo_dir")
+                if raw_dir:
+                    return Path(raw_dir).expanduser().resolve()
+            except (OSError, json.JSONDecodeError):
+                pass
+        return None
+
+    def _rel_path(self, file_path: str, repo: Path) -> str:
+        p = Path(file_path)
+        if p.is_absolute():
+            try:
+                return p.resolve().relative_to(repo).as_posix()
+            except ValueError:
+                return str(file_path)
+        return p.as_posix()
+
     def add_entry(
         self,
         *,
@@ -142,9 +164,57 @@ class DebugManifestManager:
     ) -> dict[str, Any]:
         if change_class not in CHANGE_CLASSES:
             raise HILRuntimeError("E_WORKSPACE_STATE_INVALID", f"Invalid change_class: {change_class}")
-        if before_hash is None and repo_dir is not None:
-            p = (Path(repo_dir) / file_path) if not Path(file_path).is_absolute() else Path(file_path)
-            before_hash = _sha256_file(p)
+        resolved_repo = self._resolve_repo_dir(repo_dir)
+        before_hash_source = "explicit" if before_hash is not None else None
+        if resolved_repo is not None:
+            p = (resolved_repo / file_path) if not Path(file_path).is_absolute() else Path(file_path)
+            rel = self._rel_path(file_path, resolved_repo)
+            if not patch:
+                ok_diff, diff_text = _run_git(resolved_repo, ["diff", "--", rel])
+                if ok_diff and diff_text:
+                    patch = diff_text
+            if before_hash is None:
+                # Prefer baseline pre-task hash if the file was already modified in USER_EXISTING
+                if self.ctx.baseline_file.is_file():
+                    try:
+                        base = json.loads(self.ctx.baseline_file.read_text(encoding="utf-8"))
+                        ue_hashes = base.get("user_existing_hashes") or {}
+                        if rel in ue_hashes and ue_hashes[rel] is not None:
+                            before_hash = ue_hashes[rel]
+                            before_hash_source = "workspace_baseline"
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                # If file was already edited before `manifest add`, recover clean HEAD working-tree hash
+                # using `git cat-file --filters` so core.autocrlf / .gitattributes match disk bytes.
+                if before_hash is None and patch:
+                    try:
+                        proc = subprocess.run(
+                            ["git", "cat-file", "--filters", f"HEAD:{rel}"],
+                            cwd=str(resolved_repo),
+                            capture_output=True,
+                            timeout=10.0,
+                        )
+                        if proc.returncode != 0:
+                            proc = subprocess.run(
+                                ["git", "show", f"HEAD:{rel}"],
+                                cwd=str(resolved_repo),
+                                capture_output=True,
+                                timeout=10.0,
+                            )
+                        if proc.returncode == 0:
+                            before_hash = hashlib.sha256(proc.stdout).hexdigest()
+                            before_hash_source = "git_head_fallback"
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                if before_hash is None:
+                    before_hash = _sha256_file(p)
+                    if before_hash is not None:
+                        before_hash_source = "working_tree_pre_edit"
+        elif before_hash is None:
+            p = Path(file_path)
+            if p.is_absolute() and p.is_file():
+                before_hash = _sha256_file(p)
+                before_hash_source = "working_tree_pre_edit"
         data = self.load()
         entry = {
             "id": f"dbg_{uuid.uuid4().hex[:8]}",
@@ -153,6 +223,7 @@ class DebugManifestManager:
             "change_class": change_class,
             "purpose": str(purpose),
             "before_hash": before_hash,
+            "before_hash_source": before_hash_source,
             "patch": patch,
             "run_id": self.ctx.run_id,
             "iteration_id": iteration_id,
@@ -183,15 +254,18 @@ class DebugManifestManager:
         if target is None:
             raise HILRuntimeError("E_WORKSPACE_STATE_INVALID", f"Debug manifest entry not found: {entry_id}")
 
+        resolved_repo = self._resolve_repo_dir(repo_dir)
         after_hash: str | None = None
-        if repo_dir is not None:
-            p = (Path(repo_dir) / target["file_path"]) if not Path(target["file_path"]).is_absolute() else Path(target["file_path"])
+        if resolved_repo is not None:
+            p = (resolved_repo / target["file_path"]) if not Path(target["file_path"]).is_absolute() else Path(target["file_path"])
             after_hash = _sha256_file(p)
-            if verify_hash_restored and target.get("before_hash") and after_hash != target["before_hash"]:
-                raise HILRuntimeError(
-                    "E_WORKSPACE_DIRTY_DEBUG",
-                    f"File '{target['file_path']}' hash after cleanup ({after_hash}) does not match pre-instrumentation hash ({target['before_hash']}).",
-                )
+        elif Path(target["file_path"]).is_absolute():
+            after_hash = _sha256_file(Path(target["file_path"]))
+        if verify_hash_restored and target.get("before_hash") and after_hash != target["before_hash"]:
+            raise HILRuntimeError(
+                "E_WORKSPACE_DIRTY_DEBUG",
+                f"File '{target['file_path']}' hash after cleanup ({after_hash}) does not match pre-instrumentation hash ({target['before_hash']}).",
+            )
 
         target["cleaned"] = True
         target["cleaned_at"] = time.time()
@@ -205,10 +279,13 @@ class DebugManifestManager:
         self.ctx.log_event("debug_manifest_cleaned", {"id": entry_id, "verified_clean": data["verified_clean"]})
         return target
 
-    def audit_against_baseline(self, repo_dir: Path) -> dict[str, Any]:
+    def audit_against_baseline(self, repo_dir: Path | None = None) -> dict[str, Any]:
         """Verify all debug entries are cleaned AND all USER_EXISTING files remain preserved."""
         data = self.load()
-        repo = Path(repo_dir).expanduser().resolve()
+        resolved = self._resolve_repo_dir(repo_dir)
+        if resolved is None:
+            raise HILRuntimeError("E_WORKSPACE_STATE_INVALID", "repo_dir is required for manifest audit (pass --repo-dir or capture baseline first)")
+        repo = resolved
         uncleaned = [e for e in data.get("entries", []) if not e.get("cleaned")]
         user_preserved: list[dict[str, Any]] = []
         user_clobbered: list[dict[str, Any]] = []
@@ -311,6 +388,7 @@ def record_build_provenance(
     }
     atomic_write_json(ctx.run_dir / "builds" / f"{build_id}.json", rec)
     ctx.record_evidence("builds", {"build_id": build_id, "bin_sha256": bin_sha, "clean_build": clean_build, "ok": rec["ok"]})
+    ctx.record_budget_usage("build_attempts", 1)
     if clean_build and rec["ok"]:
         ctx.update_gate("clean_build_verified", True)
     return rec
@@ -323,6 +401,7 @@ def generate_final_report(
     baseline_comparison: dict[str, Any] | None = None,
     final_safety: dict[str, Any] | None = None,
     functional_changes_summary: list[str] | None = None,
+    notes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Generate structured 33-field final report (`report.json` & `report.md`, Section 9).
 
@@ -345,12 +424,18 @@ def generate_final_report(
 
     chain = state.get("evidence_chain") or {}
     latest_build = chain.get("builds", [])[-1] if chain.get("builds") else None
-    latest_flash = chain.get("flashes", [])[-1] if chain.get("flashes") else None
+    flashes_list = chain.get("flashes", []) or []
+    latest_flash = flashes_list[-1] if flashes_list else None
+    latest_succeeded_flash = next((f for f in reversed(flashes_list) if isinstance(f, dict) and f.get("ok")), None)
+    built_sha = (latest_build or {}).get("bin_sha256")
+    last_flashed_sha = (latest_succeeded_flash or {}).get("bin_sha256")
+    latest_build_flashed_ok = bool(built_sha and last_flashed_sha and built_sha == last_flashed_sha)
     latest_cap = chain.get("captures", [])[-1] if chain.get("captures") else None
     acc = final_acceptance or (chain.get("acceptances", [])[-1] if chain.get("acceptances") else {})
     metrics = (acc.get("metrics") or {}) if isinstance(acc, dict) else {}
     cov = metrics.get("coverage") or {}
-    safety = final_safety or {}
+    persisted_safety = state.get("final_safety") if isinstance(state.get("final_safety"), dict) else {}
+    safety = {**persisted_safety, **(final_safety or {})}
 
     def _val(v: Any, fallback: str = "NOT_MEASURED") -> Any:
         return v if v is not None else fallback
@@ -387,7 +472,14 @@ def generate_final_report(
         "10_experiment_hypotheses": [e.get("hypothesis") for e in experiments if e.get("hypothesis")],
         "11_experiment_iterations": experiments,
         "12_build_toolchain_and_config": latest_build or "NOT_MEASURED",
-        "13_final_firmware_sha256": (latest_build or {}).get("bin_sha256"),
+        "13_final_firmware_sha256": built_sha,
+        "13_firmware_flash_provenance": {
+            "latest_built_sha256": built_sha,
+            "last_flashed_sha256": last_flashed_sha,
+            "latest_build_flashed_ok": latest_build_flashed_ok,
+            "flash_attempt_count": len(flashes_list),
+            "flash_success_count": sum(1 for f in flashes_list if isinstance(f, dict) and f.get("ok")),
+        },
         "14_flash_and_version_verification": latest_flash or "NOT_MEASURED",
         "15_power_and_boot_evidence": (latest_cap or {}).get("boot_status") or "UNVERIFIED",
         "16_measurement_window": {
@@ -440,11 +532,19 @@ def generate_final_report(
                 and state.get("gates", {}).get("safe_shutdown_confirmed")
             ),
         },
+        "notes": list(notes or []),
     }
 
     atomic_write_json(ctx.report_json_file, report_data)
 
     # Render concise Markdown summary
+    if built_sha and latest_build_flashed_ok:
+        fw_sha_md = f"`{built_sha}` (built & flashed OK)"
+    elif built_sha:
+        fw_sha_md = f"`{built_sha}` (**BUILT ONLY — NOT FLASHED**; last flashed: `{last_flashed_sha or 'NONE'}`)"
+    else:
+        fw_sha_md = "`NOT_MEASURED`"
+
     md_lines = [
         f"# BES HIL Final Acceptance Report (`{ctx.run_id}`)",
         "",
@@ -453,7 +553,7 @@ def generate_final_report(
         f"- **3. Chip / Board**: `{profile['chip']['model']}` / `{profile['board']['model']}`",
         f"- **4. Topology**: `{report_data['4_topology']}`",
         f"- **5. Board Profile**: `{report_data['5_board_profile']}`",
-        f"- **13. Final Firmware SHA-256**: `{_val(report_data['13_final_firmware_sha256'])}`",
+        f"- **13. Final Firmware SHA-256**: {fw_sha_md}",
         f"- **15. Boot Evidence**: `{report_data['15_power_and_boot_evidence']}`",
         f"- **18. Complete Cycles**: `{_val(report_data['18_complete_cycles'])}`",
         f"- **19. Steady Mean Current (mA)**: `{_val(report_data['19_mean_current_ma'])}`",

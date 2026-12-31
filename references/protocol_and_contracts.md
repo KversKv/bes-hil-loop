@@ -29,6 +29,18 @@ Every `bes_hil_runner.py` command emits ONLY machine-parseable UTF-8 JSON to `st
 
 Legacy top-level keys (`bridge`, `checks`, `upload`, `inspect_bin`, `flash`, `capture`, `analyze`, `pwron_boot`, `pwron_boot_warning`) remain preserved for backward compatibility.
 
+### LLM Summary Output Mode (`--summary` / `BES_HIL_SUMMARY=1`)
+
+Passing `--summary` (or setting `BES_HIL_SUMMARY=1`; override with `--full`) switches stdout to a flat, single-line compact summary JSON with zero `data`/`compat_fields` duplication and without large raw arrays (e.g., 200-bucket waveform profiles or 80-bucket window profiles). All full evidence files (`builds/`, `flash/`, `logs/`, `captures/`, `report.json`, `report.md`) are still persisted untouched to `<run_dir>`, and error payloads (`ok == false`) remain lossless.
+
+### Stage-Level Composite Commands (`prepare`, `run-matrix`, `run-cycle`, `finalize`) & Steady-DC Evaluation (`--eval-mode steady_dc`)
+
+- `prepare` runs `doctor -> init (+ optional sync-bridge) -> lease acquire -> [baseline] -> stage 1` in one call, halting early if `doctor` fails or `ch9114f_port_required: true`.
+- `run-cycle` executes `[record-build] -> flash -> [boot-log] -> ppk2-capture -> [ppk2-windows] -> [evaluate]` in one invocation, stopping at the first failed step (`failed_step`) and persisting every sub-step artifact to `<run_dir>`.
+- `run-matrix` executes N variants sequentially in one call (reusing `run-cycle` and auto-inheriting the run's active lease), saves the full matrix to `<run_dir>/matrix_*.json`, and returns a compact N-row comparison table (`rows`) under `--summary`.
+- `finalize` runs `[manifest clean] -> manifest audit -> power off -> [GPIO Hi-Z] -> lease release (auto-inherited) -> stage progression -> 33-field report` in one call, always executing safe power-off and lease release even if manifest audit fails.
+- `evaluate --eval-mode steady_dc` (also supported on `run-cycle` and `run-matrix`) validates constant-load/DC power workloads (WFI, Maxpower) by relaxing periodic cycle thresholds (`min_complete_cycles=0`, `target_period_ms=None`, `duration_s<=3.0`) while still enforcing boot confirmation, sampling quality, post-boot settle, anti-mock, clean build, and debug manifest gates.
+
 When `ok == false`, `error` always contains:
 - `code`, `category` (one of 14 categories), `message`, `retryable`, `safe_to_retry`, `max_retries`, `auto_recover_allowed`, `recommended_action`, `allow_firmware_change`, `possible_causes`, `required_evidence`, `stop_condition`, `details`.
 

@@ -75,6 +75,23 @@ EVIDENCE_SUBDIRS: tuple[str, ...] = (
     "patches",
 )
 
+LATEST_RUN_DIRNAME = "latest"
+
+
+def _rmtree_best_effort(path: Path) -> None:
+    for attempt in range(4):
+        try:
+            if not path.exists():
+                return
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt >= 3:
+                return
+            time.sleep(0.05)
+
 
 def atomic_write_json(path: Path, payload: Any) -> None:
     """Atomically write UTF-8 JSON via temp file + os.replace."""
@@ -242,9 +259,8 @@ class BudgetTracker:
 class RunContext:
     """Persistent Stage 0-6 state machine & run-level evidence manager."""
 
-    def __init__(self, run_dir: Path) -> None:
+    def __init__(self, run_dir: Path, *, run_id: str | None = None) -> None:
         self.run_dir = Path(run_dir).resolve()
-        self.run_id = self.run_dir.name
         self.run_file = self.run_dir / "run.json"
         self.state_file = self.run_dir / "state.json"
         self.approval_file = self.run_dir / "approval.json"
@@ -256,6 +272,18 @@ class RunContext:
         self.experiments_file = self.run_dir / "experiments.jsonl"
         self.report_json_file = self.run_dir / "report.json"
         self.report_md_file = self.run_dir / "report.md"
+        resolved_id = run_id
+        if not resolved_id:
+            for meta_file in (self.state_file, self.run_file):
+                if meta_file.is_file():
+                    try:
+                        data = json.loads(meta_file.read_text(encoding="utf-8"))
+                        if isinstance(data, dict) and data.get("run_id"):
+                            resolved_id = str(data["run_id"])
+                            break
+                    except (OSError, json.JSONDecodeError):
+                        pass
+        self.run_id = resolved_id or self.run_dir.name
 
     @classmethod
     def create(
@@ -271,14 +299,25 @@ class RunContext:
         approval: Stage0Approval | None = None,
     ) -> "RunContext":
         rid = run_id or f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-        run_dir = Path(runs_root).resolve() / rid
-        if run_dir.exists():
-            raise HILRuntimeError("E_WORKSPACE_STATE_INVALID", f"Run directory already exists: {run_dir}")
-        run_dir.mkdir(parents=True, exist_ok=False)
+        root = Path(runs_root).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        run_dir = root / LATEST_RUN_DIRNAME
+        if (run_dir / "state.json").is_file():
+            try:
+                prev = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+                if isinstance(prev, dict) and prev.get("run_id") == rid:
+                    raise HILRuntimeError("E_WORKSPACE_STATE_INVALID", f"Run directory already exists: {run_dir}")
+            except (OSError, json.JSONDecodeError):
+                pass
+        # Full-replacement run store: clear previous latest/ and any legacy run_* dirs
+        for stale in list(root.iterdir()):
+            if stale.is_dir():
+                _rmtree_best_effort(stale)
+        run_dir.mkdir(parents=True, exist_ok=True)
         for sub in EVIDENCE_SUBDIRS:
             (run_dir / sub).mkdir(parents=True, exist_ok=True)
 
-        ctx = cls(run_dir)
+        ctx = cls(run_dir, run_id=rid)
         profile = validate_board_profile(board_profile or DEFAULT_BOARD_PROFILE)
         budget = BudgetTracker(limits=budget_limits)
 
@@ -319,6 +358,7 @@ class RunContext:
             "budget": budget.snapshot(),
             "last_fault": None,
             "recovery_history": [],
+            "final_safety": {},
             "task_outcome": "IN_PROGRESS",
             "hardware_safety_outcome": "NOT_ENERGIZED",
         }
@@ -334,10 +374,20 @@ class RunContext:
 
     @classmethod
     def load(cls, runs_root: Path, run_id: str) -> "RunContext":
-        run_dir = Path(runs_root).resolve() / run_id
-        if not (run_dir / "state.json").is_file():
-            raise HILRuntimeError("E_WORKSPACE_STATE_INVALID", f"Run not found: {run_id}")
-        return cls(run_dir)
+        root = Path(runs_root).resolve()
+        latest_dir = root / LATEST_RUN_DIRNAME
+        latest_state = latest_dir / "state.json"
+        if latest_state.is_file():
+            try:
+                data = json.loads(latest_state.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("run_id") == run_id:
+                    return cls(latest_dir, run_id=run_id)
+            except (OSError, json.JSONDecodeError):
+                pass
+        legacy_dir = root / run_id
+        if (legacy_dir / "state.json").is_file():
+            return cls(legacy_dir, run_id=run_id)
+        raise HILRuntimeError("E_WORKSPACE_STATE_INVALID", f"Run not found: {run_id}")
 
     def read_state(self) -> dict[str, Any]:
         return json.loads(self.state_file.read_text(encoding="utf-8"))
@@ -377,6 +427,27 @@ class RunContext:
         st["budget"] = tracker.snapshot()
         self.write_state(st)
 
+    def record_budget_usage(self, counter: str, amount: float = 1) -> dict[str, Any]:
+        """Increment a persistent budget counter without retroactively failing completed hardware ops."""
+        st = self.read_state()
+        usage = st["budget"]["usage"]
+        limits = st["budget"]["limits"]
+        mapping = {
+            "iterations": "max_iterations",
+            "build_attempts": "max_build_attempts",
+            "flash_attempts": "max_flash_attempts",
+            "capture_attempts": "max_capture_attempts",
+            "power_on_s": "max_power_on_s",
+        }
+        if counter not in mapping:
+            raise ValueError(f"Unknown budget counter: {counter}")
+        new_val = usage.get(counter, 0) + amount
+        usage[counter] = round(new_val, 3) if isinstance(new_val, float) else new_val
+        usage["elapsed_runtime_s"] = round(time.time() - float(usage.get("started_at", time.time())), 2)
+        self.write_state(st)
+        lim = limits.get(mapping[counter])
+        return {"counter": counter, "value": usage[counter], "limit": lim, "exceeded": bool(lim is not None and usage[counter] > lim)}
+
     def log_event(self, event_type: str, payload: dict[str, Any]) -> None:
         append_jsonl(
             self.events_file,
@@ -408,6 +479,39 @@ class RunContext:
         st = self.read_state()
         st["lease"] = lease_info
         self.write_state(st)
+
+    def update_safety_state(
+        self,
+        *,
+        vsys_state: str | None = None,
+        gpio_state: str | None = None,
+        lease_released: bool | None = None,
+        hardware_safety_outcome: str | None = None,
+        safe_shutdown_confirmed: bool | None = None,
+    ) -> dict[str, Any]:
+        st = self.read_state()
+        fs = dict(st.get("final_safety") or {})
+        if vsys_state is not None:
+            fs["vsys_state"] = vsys_state
+        if gpio_state is not None:
+            fs["gpio_state"] = gpio_state
+        if lease_released is not None:
+            fs["lease_released"] = lease_released
+        st["final_safety"] = fs
+        if hardware_safety_outcome is not None:
+            st["hardware_safety_outcome"] = hardware_safety_outcome
+        if safe_shutdown_confirmed is not None:
+            st["gates"]["safe_shutdown_confirmed"] = bool(safe_shutdown_confirmed)
+        self.write_state(st)
+        self.log_event(
+            "safety_state_updated",
+            {
+                "final_safety": fs,
+                "hardware_safety_outcome": st.get("hardware_safety_outcome"),
+                "safe_shutdown_confirmed": st["gates"].get("safe_shutdown_confirmed"),
+            },
+        )
+        return st
 
     def transition(self, target_stage: str, *, step: str = "", force_terminal: bool = False) -> dict[str, Any]:
         """Enforce legal stage transitions and mandatory stage gates (P0-01)."""

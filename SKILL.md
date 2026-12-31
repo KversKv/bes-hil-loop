@@ -15,131 +15,149 @@ description: >-
   bes-hil-loop, PPK2验收, 休眠唤醒测试, 频率台阶电流.
 metadata:
   author: KversK
-  version: "2.0.0"
+  version: "2.2.0"
 ---
 
-# BES Hardware-in-the-Loop Autonomous Engineering System (`bes-hil-loop` v2.0)
+# BES Hardware-in-the-Loop Autonomous Engineering System (`bes-hil-loop` v2.2)
 
-Reliable, deterministic, safe, recoverable, and auditable AI HIL closed-loop system for BES SoCs.
+Reliable, deterministic, safe, recoverable, and ultra-low-turn AI HIL closed-loop system for BES SoCs.
 
 ## Core Responsibility Split
 
 | Layer | Owns |
 |---|---|
-| **AI Agent** | Understand requirements, read SDK, analyze code, implement features, form hypotheses, interpret waveforms/logs, choose next debug step |
-| **Deterministic Python Runtime (`scripts/bes_hil_runner.py` + `scripts/hil_core/`)** | Parameter validation, Stage 0 approval & TTL, cross-process Hardware Lease + fencing tokens, Stage 0–6 state machine gates, execution budgets & stuck-loop convergence, operation idempotency, SHA-256 artifact integrity, subprocess timeout & preemptive `emergency-stop`, measurement quality & acceptance contracts, workspace baseline & debug manifest verification, unified UTF-8 JSON output |
+| **AI Agent** | Understand requirements, inspect/edit SDK code in batched calls, form hypotheses, interpret compact summaries, decide next step |
+| **Deterministic Python Runtime (`scripts/bes_hil_runner.py` + `scripts/hil_core/`)** | Parameter validation, Stage 0 approval & TTL, cross-process Hardware Lease + fencing tokens, Stage 0–6 state machine gates, budgets & convergence, idempotency, SHA-256 integrity, subprocess timeout & `emergency-stop`, measurement/acceptance contracts, workspace baseline & debug manifest verification, stage-level orchestration (`prepare`, `run-matrix`, `run-cycle`, `finalize`) & `--summary` JSON output |
 
-**Zero Mid-Run Interrupts Within Approved Boundaries**: Once Stage 0 parameters, Board Profile, budgets, and all 3 hardware safety confirmations are bound, Stages 1–6 execute autonomously within those boundaries. Operations exceeding approved bounds, exhausting budgets, or encountering `UNSAFE_UNKNOWN` halt safely and report immediately.
+## Low-Turn & Low-Token Execution Discipline (Mandatory — Target 10–18 LLM Turns)
+
+Every LLM turn resends the entire conversation prefix (~45–55k tokens), so **minimizing turn count** is the #1 optimization:
+
+1. **Stage-Level One-Shot Commands (Never Drip-Feed Ceremony)**:
+   - **Stage 0–1**: Use **`prepare --summary`** (1 turn = `doctor` + `init` + `lease acquire` + `baseline` + `stage 1`) instead of 6–11 separate calls!
+   - **Stage 2–4 Multi-Variant Sweep**: Use **`run-matrix --summary`** (1 turn for ALL N variants, returning a compact N-row comparison table) instead of calling `run-cycle` or `flash`/`capture` one variant per turn! For a single variant, use **`run-cycle --summary`**.
+   - **Stage 5–6 Closeout**: Use **`finalize --summary`** (1 turn = `[manifest clean]` + `manifest audit` + `power off` + `[GPIO Hi-Z]` + `lease release` + `stage COMPLETED` + `report`) instead of 7–9 separate calls!
+2. **Black-Box Runner Rule**: Treat `scripts/bes_hil_runner.py` and `scripts/hil_core/*.py` as a **black-box CLI**. **Never read their Python source files** or spam `--help` — all supported flags are documented below.
+3. **Always Use `--summary`** (or `export BES_HIL_SUMMARY=1` once): Emits flat single-line JSON (~300–1,400 bytes, dropping 200-bucket arrays and duplicate keys) while persisting 100% of raw evidence JSON to `<run_dir>`. Never pass `--full` unless debugging a specific missing field.
+4. **Batched SDK Exploration & Batch Compilation (Avoid 20+ Grep/Make Turns)**:
+   - Never run `grep` / `sed` / `cat` one file per turn and never `cat` whole 10 KB+ `target.mk` files into context. Combine initial SDK macro/symbol lookups into **ONE compound shell inspection command** printing only matched lines + ±10 lines of context (e.g. `grep -rn ... | head -n 60`), or delegate deep build-error hunts to a read-only subagent.
+   - Never compile N firmware variants in N separate LLM turns: write **ONE shell loop** compiling all variants into isolated `O=out/<var>` directories (logging full build output to files and printing only pass/fail + last 25 lines on error).
+5. **Steady-State DC vs Periodic Acceptance**: Default `evaluate` expects periodic wakeup bursts (`min_complete_cycles >= 2`). For **constant-load / DC benchmarks** (WFI, Maxpower), pass `--eval-mode steady_dc` + `--duration 4.0`.
+6. **Shell Hygiene**: Always bound noisy commands (`git log --oneline -n 10`, `tail -n 30` build logs).
+
+## Stage 0 One-Shot Protocol (Zero Mid-Run Interrupts)
+
+0. **Template Request Only** (`输入模板`, `提问模板`, `需要提供什么信息`, `怎么提需求`): Load [references/intake_and_report_templates.md](./references/intake_and_report_templates.md) Section 0 and reply directly. Do **not** run `doctor` / `prepare`.
+1. **Zero-Follow-Up Fast Path (Skip Loading 13 KB Template Doc!)**: If the user's initial message already provides all required fields (**编译指令、测试目标、下载串口、PWRON IO、日志串口策略、DUT Vsys 电压、安全确认 `OK`**) and has no unspecified `ibrt`/complex wait or log-marker policy, do **not** read `references/intake_and_report_templates.md`. Run **`prepare --confirm-all-safety --summary`** directly (if `prepare` stops at `failed_step: "doctor"` with `ch9114f_port_required: true`, ask once for the CH9114F COM port using `ports` from its output; otherwise proceed straight into Stages 1–6 autonomously!).
+2. **Single-Turn Intake (Only When Fields Are Missing)**: Run `doctor --summary` first, load [references/intake_and_report_templates.md](./references/intake_and_report_templates.md) Section 1, pre-fill known items, and ask **ALL missing items** (including SDK/build host, `CH9114F` COM port if `ch9114f_port_required: true`, `ibrt`/complex wait/log-marker, and all 3 safety confirmations) in **ONE single turn**. Once confirmed, run `prepare --confirm-all-safety --summary` and execute Stages 1–6 autonomously.
 
 ## Hardware Stack & Transports
 
-All 5 sibling hardware skills live on Windows (`.agents/skills/` or `.claude/skills/`): `ch9114f-gpio`, `bes-download`, `ppk2-debug`, `bes-chip-debug`, `i2c-reg` (all self-contained with zero external repo dependency). **Never run Windows `.exe`/`.dll` on Linux.**
+All 5 sibling hardware skills live on Windows (`.agents/skills/` or `.claude/skills/`): `ch9114f-gpio`, `bes-download`, `ppk2-debug`, `bes-chip-debug`, `i2c-reg`. **Never run Windows `.exe`/`.dll` on Linux.**
 
-`scripts/bes_hil_runner.py` is the single unified entry (`--transport auto|local|bridge|mock`):
-1. **Local Windows + Samba (`--transport local`, auto on Windows)**: Direct in-process execution via `hil_core.HardwareRuntime` (same policy, lease, SHA-256, and idempotency logic as Bridge — zero tunnel).
-2. **Remote Linux + Hardened Windows Lab Bridge (`--transport bridge`, auto on Linux/macOS)**: Includes **Windows VDI + Samba + VS Code Remote-SSH + Claude Code**. Talks over SSH `RemoteForward` (`127.0.0.1:<PORT>`) with constant-time Bearer token auth, strict CLI allowlist, and SHA-256 `/upload`.
-3. **Controlled Simulation (`--transport mock --mock-scenario <name>`)**: 16 fault-injection scenarios. Every Mock response carries `"simulation": true` and is **strictly rejected** for real acceptance `PASS`.
+`scripts/bes_hil_runner.py` is the single entry (`--transport auto|local|bridge|mock`):
+1. **Local Windows + Samba (`--transport local`, auto on Windows)**: Direct in-process `hil_core.HardwareRuntime`.
+2. **Remote Linux + Hardened Windows Lab Bridge (`--transport bridge`, auto on Linux/macOS)**: Windows VDI + Samba + VS Code Remote-SSH over `RemoteForward` (`127.0.0.1:<PORT>`). Manage via `python scripts/win_bridge_deploy.py status|restart|stop|logs|doctor`.
+3. **Simulation (`--transport mock --mock-scenario <name>`)**: 16 fault-injection scenarios; always carries `"simulation": true` and is **strictly rejected** for real acceptance `PASS`.
 
 ## Non-Negotiable Hardware & Safety Invariants
 
-1. **Vsys ON ≠ Chip Booted, Ramp-Hold Support & Default `100 ms` `PWRON`**:
-   - On standard BES EVBs (e.g., 3.8 V `source` default), energizing `Vsys` puts the chip in PMU-OFF (`~1–5 µA`). `ppk2-capture --mode source` power-cycles `Vsys`, so pass `--pwron-pin <PIN> --pwron-active <high|low> --pwron-ms 100` (and `--boot-mode vsys-pwron-hold` for boards requiring `PWRON` asserted *during* the `Vsys` ramp; if `vsys-pwron` fails BootROM sync, switch to `vsys-pwron-hold`).
-   - Keep `PWRON` at the board-confirmed boot width (default `100 ms`, released to `hiz`); longer pulses can trigger post-boot PWRKEY callbacks or forced shutdown.
-   - **VDI Serial-Port Passthrough (`串口穿透`) CH9114F Fallback**: When VDI forwards COM ports via serial redirection (stripping USB VID/PID), `doctor` / `ch9114f-gpio list` returns `ch9114f_port_required: true` (`count == 0`). **Immediately ask the user to specify the CH9114F COM port** (listing visible COM ports from `doctor`) and pass `--ch9114f-port <COMx>` (or set `BES_HIL_CH9114F_PORT` / Board Profile `devices.gpio.port`).
-2. **Boot-Log First (`boot-log`) & Multi-Evidence Boot Verification**:
-   - Before debugging waveforms or timing, establish **DUT running + cold-boot log visible** using atomic `bes_hil_runner.py boot-log` (runs `serial-peek` + `Vsys` + `PWRON` inside `_hw_lock`, solving Bridge lock deadlock).
-   - Never judge "app not running" solely from low current amplitude (e.g., `<100 µA` controlled sleep or 32K clock busy-wait still proves app is running); conversely, flat `~1–5 µA` with zero boot evidence triggers `PMU_OFF_SUSPECTED` (check `PWRON` first).
-3. **Never Guess COM Ports, Never Sweep Baud Rates, Enforce `DEBUG_PORT` Consistency**:
-   - Only access Stage 0 confirmed `DL_COM` / `LOG_COM`. Across BES chips, `DEBUG_PORT=1` (with no conflicting `UART1_IOMUX_INDEX`) routes logs through `DL_COM`.
-   - If confirmed `LOG_COM` + atomic `boot-log` captures 0 bytes, **do NOT blindly sweep COM ports or baud rates (921600/1M/2M)** — pivot immediately to `DEBUG_PORT`, `--boot-mode vsys-pwron-hold`, clock source/UART init, or `bes-chip-debug detect`.
-4. **Hardware-Side Policy & High-Risk Operation Lock**:
-   - Both Local and Bridge enforce the exact same allowlist: eFuse/OTP write, `erase-chip`, `raw`, custom flash addresses, arbitrary I2C/PMU writes, unauthorized GPIO pins, out-of-range voltages, `--dll`, and path traversal are blocked by default.
-   - Firmware is staged with an `artifact_id` and re-hashed (SHA-256) immediately before flashing.
-5. **No Blind Timeout Retries & Honest Safety Reporting**:
-   - Side-effecting remote operations (`flash`, `power`, `ppk2-capture`) never auto-retry on HTTP timeout; query `op-status` and verify hardware state first.
-   - Software watchdog / `emergency-stop` is **not** a physical fail-safe. PPK2 CLI cannot electrically read back `VOUT` (`COMMAND_ONLY`); if power-off or Hi-Z release fails, the runtime reports `UNSAFE_UNKNOWN` and demands physical inspection.
-6. **Protect User Workspace (`USER_EXISTING` ≠ Verified!) & Clean Stage 6 Acceptance**:
-   - Capture `baseline` before editing; never run `git reset --hard`, `git clean -fd`, or `git checkout -- .`. **Note**: `USER_EXISTING` edits in the workspace are protected from deletion, **NOT proven hardware-verified** — include them in root-cause checks!
-   - Stage 6 is gated on 100% cleaned `debug_manifest.json`, verified clean build, real (non-mock) clean measurement, and final safe shutdown (`Vsys OFF` + GPIO `hiz` + lease release).
+1. **Vsys ON ≠ Chip Booted, Ramp-Hold & Default `100 ms` `PWRON`**:
+   - Energizing `Vsys` (default `3800 mV` `source`) leaves BES EVBs in PMU-OFF (`~1–5 µA`). Always pass `--pwron-pin <PIN> --pwron-active <high|low> --pwron-ms 100` (use `--boot-mode vsys-pwron-hold` / `--mode vsys-pwron-hold` when PWRON must be held during Vsys ramp). Keep `PWRON` at `100 ms` (released `hiz`).
+   - **VDI Serial-Port Passthrough (`串口穿透`)**: When `doctor`/`prepare` returns `ch9114f_port_required: true`, ask for the CH9114F COM port in Stage 0 and pass `--ch9114f-port <COMx>` (or `BES_HIL_CH9114F_PORT`).
+2. **Boot-Log First & Multi-Evidence Boot Verification**:
+   - Establish **DUT running + cold-boot log visible** via atomic `boot-log` (`run-cycle --boot-log` / `run-matrix --boot-log-first-only` or `--boot-log`).
+   - Low current (`<100 µA` sleep/32K busy-wait) ≠ dead app; flat `~1–5 µA` with zero boot evidence triggers `PMU_OFF_SUSPECTED`.
+3. **Never Guess COM Ports, Never Sweep Baud Rates, Enforce `DEBUG_PORT`**:
+   - Only access Stage 0 confirmed `DL_COM` / `LOG_COM`. On BES chips, `DEBUG_PORT=1` (no conflicting `UART1_IOMUX_INDEX`) routes logs through `DL_COM`. If `boot-log` gets 0 bytes, pivot to `DEBUG_PORT`, `vsys-pwron-hold`, clock/UART init, or `bes-chip-debug detect`.
+4. **Hardware-Side Policy & High-Risk Lock**:
+   - eFuse/OTP write, `erase-chip`, `raw`, custom flash addresses, arbitrary I2C/PMU writes, unauthorized GPIO pins, out-of-range voltages, `--dll`, and path traversal are blocked by default. Firmware is staged with `artifact_id` and re-hashed (SHA-256) immediately before flashing.
+5. **No Blind Timeout Retries, Quarantine Recovery & Honest Safety**:
+   - Never auto-retry side-effecting ops (`flash`, `power`, `ppk2-capture`) on HTTP timeout; query `op-status` first.
+   - After `emergency-stop` / quarantine: `lease status` / `doctor` → confirm Vsys OFF & GPIO Hi-Z → `lease clear-quarantine --note "<reason>"` → `lease acquire` → retry with a fresh `--idempotency-key`.
+   - PPK2 cannot electrically read back `VOUT` (`COMMAND_ONLY`); power-off/Hi-Z failure reports `UNSAFE_UNKNOWN` and demands physical inspection. **Omit `--keep-power` by default** so Vsys cuts before offline analysis.
+6. **Post-Boot Settle Gate Before Power Measurement**:
+   - **`noapp_test`**: steady-state window MUST start **>= `500 ms`** after boot (`--scenario noapp_test`).
+   - **`ibrt` / complex (BT/BLE/TWS/ANC/Audio/RTOS)**: default **>= `1000 ms`** (`--scenario ibrt --post-boot-wait-ms <ms>`); confirm exact wait & optional `--ready-log-pattern` in Stage 0.
+7. **Workspace Protection (`USER_EXISTING` ≠ Verified) & Clean Stage 6 Acceptance**:
+   - `prepare --repo-dir <SDK_DIR>` captures `baseline`; call `manifest add` **before** temporary edits; never run `git reset --hard`, `git clean -fd`, or `git checkout -- .`. `USER_EXISTING` edits are preserved, not proven hardware-verified.
+   - Stage 6 requires 100% cleaned `debug_manifest.json`, verified clean build (`--clean-build`), real (non-mock) `evaluate`, and final safe shutdown (`finalize --summary` runs `manifest audit` + `power off` + `GPIO Hi-Z` + `lease release` + `report`).
 
-## Field Debugging & Attribution Discipline (Avoid 20-Round Loops)
+## Field Debugging Discipline
 
-1. **Waveform Anti-Aliasing & Batch Slicing**: Never conclude "no periodic pulses" from a full-trace sparkline (startup inrush flattens narrow bursts). Always zoom steady-state windows in **one batch call** via `ppk2-windows --windows "step24=...,step48=...,sleep=..."` (runs in-process inside Bridge/Local in `< 0.1 s` instead of 10+ separate `ppk2-window` calls), avoid trusting coarse `50–100 ms` buckets for narrow (`~10 ms`) steps, and measure period across **`>= 3` steady-state pulses**.
-2. **One-Shot Steady-State Capture Sizing**: Never waste 2–3 trial captures (`5 s` → `6 s` → `9 s`). Size `--duration` in one shot to cover cold-boot overhead + desired steady-state cycles (e.g., `--duration 9.0` or `--steady-cycles 5 --target-period-ms 1000` for 5 cycles @ 1 s; `evaluate` and `analysis.py` automatically skip the cold-boot plateau when `steady_state_start_ms: "auto"` / `auto_skip_cold_boot: true`).
-3. **Evidence-Based Attribution**: Once SHA-256 changes and `dldtool` succeeds (`returncode == 0`, no `PROGRAMMING FAILED`), do **not** assume "flash didn't take" — find which variable changes behavior (or check boot-log marker).
-4. **No Software Multipliers for Hardware Clock Faults**: Normal uncalibrated RC32K drift is `~2–4%`. If measured timing deviates by `> 10%` or orders of magnitude (`2x–40x`), **never** apply software delay multiplier hacks — inspect clock source, calibration, CMU dividers, and `hwtimer` init directly.
-5. **Decisive Experiments Over Guess-and-Flash**: Each compile-flash-capture iteration costs ~1 min+; design every edit to **cleanly split two competing hypotheses** rather than testing vague tweaks.
+1. **Anti-Aliasing & Batch Slicing**: Never trust full-trace sparklines, full-trace mean (includes cold boot), or single-point min. Pass `--windows "steady=1500:3500"` directly to `run-matrix` / `run-cycle` (or `ppk2-windows`), returning `mean_ma` + `p5/p25/median/p75/p95/p99` in `< 0.1 s`. Measure periodic cycles across `>= 3` steady pulses.
+2. **One-Shot Capture Sizing**: `--duration 4.0` for steady DC (WFI/Maxpower); `--steady-cycles 5 --target-period-ms 1000` for periodic wakeup.
+3. **Evidence-Based Attribution & No Clock Multiplier Hacks**: Once SHA-256 changes and `dldtool` succeeds, don't blame flash. For clock deviation `> 10%` (beyond 2–4% RC32K drift), fix clock source / CMU dividers / `hwtimer`, never add software delay multipliers.
 
-## Stage 0–6 Closed-Loop Workflow & Mandatory Gates
+## Stage 0–6 Low-Turn Workflow (Typical 10–16 Turns Total)
 
 ```text
-Stage 0: One-Shot Intake + Board Profile + Budgets + 3 Safety Confirmations (`init --confirm-all-safety`)
-   ↓ [Gate: stage0_approved & unexpired TTL]
-Stage 1: Non-invasive `doctor`/`capabilities` + `lease acquire` + `baseline` + Optional A/B Baseline + Code Edit + `manifest add`
-   ↓
-Stage 2: Compile on Linux (local or SSH) + Record Build Provenance (commit, diff hash, config hash, BIN SHA-256)
-   ↓
-Stage 3: Staged Upload (`artifact_id`) + Pre-Flash SHA-256 Verify + Controlled Flash (`flash --idempotency-key ...`) + Boot Evidence
-   ↓
-Stage 4: Atomic `ppk2-capture` (with `--pwron-pin` in `source` mode) + Multi-Evidence Boot Check + Measurement Quality + Fault Triage
-   ↺ [Autonomous iteration within Budget & Convergence limits; stop if environment/measurement invalid]
-Stage 5: Remove ONLY task-introduced `DEBUG_INSTRUMENTATION`/`EXPERIMENTAL_CHANGE` + `manifest clean` + `manifest audit` (preserve `USER_EXISTING`)
-   ↓ [Gate: debug_manifest_clean == true]
-Stage 6: Clean Rebuild + Re-Flash + Multi-Cycle Acceptance (`evaluate`) + `power --state off` / Hi-Z + `lease release` + `report` (33 fields)
+Turn 1      : `prepare --confirm-all-safety --repo-dir <SDK_DIR> --summary` (doctor + init + lease + baseline + stage 1)
+Turns 2–4   : ONE compound SDK grep/inspection command -> `manifest add` (if temp edit needed) -> code edit
+Turn 5      : ONE shell loop compiling all variants into isolated `O=out/<var>` directories
+Turn 6      : `run-matrix --variants "v1=...,v2=..." --windows "steady=1500:3500" --summary` (ALL N variants in 1 turn!)
+Turns 7–8   : Remove temp debug edits -> clean rebuild (if needed) -> `run-cycle --clean-build --evaluate --eval-mode <periodic|steady_dc> --summary`
+Turn 9      : `finalize --clean-entry <DBG_ID> --hiz-pins D0 --summary` (manifest audit + power off + Hi-Z + lease release + stage + 33-field report)
 ```
 
 ## Unified Runner CLI Quick Reference
 
+Common flags (`--summary`, `--compact`, `--full`, `--run-id`, `--board-profile`, `--idempotency-key`, `--lease-id`, `--fencing-token`, `--ch9114f-port`) work **before or after** any subcommand (`allow_abbrev=False`), **except `run <skill>`** where Runner options MUST precede `run`.
+
 ```bash
+export BES_HIL_SUMMARY=1
 RUNNER=~/.claude/skills/bes-hil-loop/scripts/bes_hil_runner.py
 
-# Lifecycle, Safety & Environment
-python3 $RUNNER init --goal "<goal>" --board-profile templates/board_profile.bes1700_evb.json --confirm-all-safety
-python3 $RUNNER doctor --include-i2c
-python3 $RUNNER capabilities
-python3 $RUNNER lease acquire --run-id <RUN_ID> --ttl-s 600
-python3 $RUNNER baseline --run-id <RUN_ID> --repo-dir <SDK_DIR>
-python3 $RUNNER status --run-id <RUN_ID>
-python3 $RUNNER resume --run-id <RUN_ID>
-python3 $RUNNER emergency-stop --reason "abnormal current"
+# 1. Stage 0–1 One-Shot Bootstrap (replaces doctor + init + lease + baseline + stage 1)
+python3 $RUNNER prepare --goal "<goal>" --board-profile templates/board_profile.bes1700_evb.json \
+  --download-com COM4 --log-mode shared_download --repo-dir <SDK_DIR> \
+  --confirm-all-safety --sync-bridge --summary
 
-# Hardware Loop (same commands for Local Windows/Samba, Remote Bridge, and Mock!)
-python3 $RUNNER flash out/<T>/<T>.bin --port COM4 --vdd-mv 3800 --mode vsys-pwron \
-  --pwron-pin D0 --pwron-active high --pwron-ms 100 --idempotency-key flash-iter1
-python3 $RUNNER boot-log --port COM4 --baud 921600 --duration 4.0 --vdd-mv 3800 \
-  --boot-mode vsys-pwron --pwron-pin D0 --pwron-active high --pwron-ms 100
-python3 $RUNNER ppk2-capture --mode source --vdd-mv 3800 --power-on-after-ms 50 \
-  --duration 9.0 --keep-power --unverified-logic --analyze-buckets 200 \
-  --boot-mode vsys-pwron --pwron-pin D0 --pwron-active high --pwron-ms 100
-# Or auto-size duration for N steady-state cycles: --steady-cycles 5 --target-period-ms 1000
-python3 $RUNNER ppk2-windows --windows "step24=3962:3972,step48=3972:3982,step96=3982:3992,sleep=4100:4900"
-python3 $RUNNER ppk2-window --start-ms 1000 --end-ms 1040
-python3 $RUNNER serial-peek --port COM4 --baud 921600 --duration 3.5
-python3 $RUNNER op-status --idempotency-key flash-iter1
-python3 $RUNNER power --mode source --vdd-mv 3800 --state off
+# Optional temporary instrumentation registration (ONLY if making temporary debug edits)
+python3 $RUNNER manifest add --run-id <RUN_ID> --file-path <REL_PATH> --kind uart_log --purpose "temp debug" --summary
 
-# Cleanup, Acceptance & Final Report
-python3 $RUNNER manifest audit --run-id <RUN_ID> --repo-dir <SDK_DIR>
-python3 $RUNNER evaluate capture_result.json --board-profile templates/board_profile.bes1700_evb.json
-python3 $RUNNER report --run-id <RUN_ID>
-python3 $RUNNER lease release --lease-id <LEASE_ID> --fencing-token <TOKEN>
+# 2. Multi-Variant Matrix Sweep in ONE Turn (e.g. 24M/48M/96M x WFI/Maxpower)
+python3 $RUNNER run-matrix --run-id <RUN_ID> --port COM4 --vdd-mv 3800 --mode vsys-pwron \
+  --pwron-pin D0 --pwron-active high --pwron-ms 100 --boot-log-first-only --boot-log-duration 3.0 \
+  --duration 4.0 --scenario noapp_test --unverified-logic --windows "steady=1500:3500" \
+  --eval-mode steady_dc --idempotency-key mat1 \
+  --variants "wfi_24m=out/wfi_24m/noapp_test.bin,wfi_48m=out/wfi_48m/noapp_test.bin,wfi_96m=out/wfi_96m/noapp_test.bin,max_24m=out/max_24m/noapp_test.bin,max_48m=out/max_48m/noapp_test.bin,max_96m=out/max_96m/noapp_test.bin" \
+  --summary
+
+# 3. Single-Variant Cycle / Stage 6 Clean Acceptance (replaces record-build + flash + boot-log + capture + windows + evaluate)
+python3 $RUNNER run-cycle out/<T>/<T>.bin --run-id <RUN_ID> --label clean_final \
+  --build-cmd "make -j T=noapp_test ..." --clean-build --port COM4 --vdd-mv 3800 --mode vsys-pwron \
+  --pwron-pin D0 --pwron-active high --pwron-ms 100 --boot-log --boot-log-duration 3.0 \
+  --duration 4.0 --scenario noapp_test --unverified-logic --windows "steady=1500:3500" \
+  --evaluate --eval-mode steady_dc --idempotency-key cyc-final --summary
+
+# 4. Stage 5–6 One-Shot Closeout (replaces manifest clean/audit + power off + Hi-Z + lease release + stage + report)
+python3 $RUNNER finalize --run-id <RUN_ID> --clean-entry <DBG_ID> --hiz-pins D0 --vdd-mv 3800 --summary
+
+# Standalone Commands (ONLY when triaging a specific step or recovering from a fault)
+python3 $RUNNER doctor --summary
+python3 $RUNNER boot-log --run-id <RUN_ID> --port COM4 --baud 921600 --duration 4.0 --vdd-mv 3800 --boot-mode vsys-pwron --pwron-pin D0 --pwron-active high --pwron-ms 100 --summary
+python3 $RUNNER ppk2-windows --windows "step24=3962:3972,step48=3972:3982,sleep=4100:4900" --summary
+python3 $RUNNER op-status --idempotency-key mat1:wfi_24m:flash --summary
+python3 $RUNNER emergency-stop --run-id <RUN_ID> --ch9114f-port <COMx> --reason "abnormal current" --summary
+python3 $RUNNER lease clear-quarantine --note "verified Vsys OFF and GPIO Hi-Z" --summary
 ```
 
 ## Stop & Escalation Conditions
 
 Halt autonomous execution, execute safe shutdown, and report immediately when:
-- Any budget or convergence limit triggers (`E_BUDGET_EXHAUSTED`: runtime, iterations, build/flash/capture attempts, repeated identical failure, no-improvement streak, duplicate diff, max power-on, max modified files).
-- Required hardware action exceeds Stage 0 authorization or Board Profile limits (`E_AUTH_APPROVAL_REQUIRED`, `E_AUTH_POLICY_DENIED`).
-- `POWER_ABNORMAL` or `UNSAFE_UNKNOWN` occurs (trigger `emergency-stop` and request manual physical inspection).
-- Side-effecting operation state is `UNKNOWN` after transport timeout/restart and cannot be verified on hardware.
-- Repeated `INVALID_MEASUREMENT` / `ENVIRONMENT_ERROR` (never blame or edit firmware on bad measurement data).
+- Any budget or convergence limit triggers (`E_BUDGET_EXHAUSTED`).
+- Action exceeds Stage 0 authorization or Board Profile (`E_AUTH_APPROVAL_REQUIRED`, `E_AUTH_POLICY_DENIED`).
+- `POWER_ABNORMAL` or `UNSAFE_UNKNOWN` occurs (run `emergency-stop` and request physical inspection).
+- Side-effecting op state is `UNKNOWN` after transport timeout and cannot be verified on hardware.
+- Repeated `INVALID_MEASUREMENT` / `ENVIRONMENT_ERROR` (never edit firmware on bad measurement data).
 
-## Progressive-Disclosure References (Load On Demand)
+## Progressive-Disclosure References (Load ONLY When Needed)
 
-- **Cross-host setup (Windows VDI + Samba + VS Code Remote-SSH + Claude Code 6-point checklist) & hardware recipes**: [references/cross_host_and_recipes.md](./references/cross_host_and_recipes.md)
-- **Stage 0 one-shot intake, Debug Manifest & 33-field Final Acceptance Report templates**: [references/intake_and_report_templates.md](./references/intake_and_report_templates.md)
-- **JSON v2.0 contract, 14 error categories, state machine gates, leases, idempotency, measurement/acceptance contracts & capability boundaries**: [references/protocol_and_contracts.md](./references/protocol_and_contracts.md)
-- **BES field troubleshooting knowledge base (symptoms, root causes, evidence, exceptions)**: [references/troubleshooting/bes_knowledge_base.md](./references/troubleshooting/bes_knowledge_base.md)
+- **Cross-host setup (VDI + Samba + Remote-SSH) & hardware recipes**: [references/cross_host_and_recipes.md](./references/cross_host_and_recipes.md)
+- **User input template, Stage 0 checklist (skip on Fast Path!), Manifest & 33-field Report schema**: [references/intake_and_report_templates.md](./references/intake_and_report_templates.md)
+- **JSON v2.0 contract, 14 error categories, state machine, leases, idempotency & capability boundaries**: [references/protocol_and_contracts.md](./references/protocol_and_contracts.md)
+- **BES field troubleshooting knowledge base (incl. `noapp_test` / `CURRENT_TEST=1` multi-freq WFI/Maxpower tips)**: [references/troubleshooting/bes_knowledge_base.md](./references/troubleshooting/bes_knowledge_base.md)
 - **Reference JSON templates**: [templates/board_profile.bes1700_evb.json](./templates/board_profile.bes1700_evb.json), [templates/approval_policy.default.json](./templates/approval_policy.default.json)
 
 ---

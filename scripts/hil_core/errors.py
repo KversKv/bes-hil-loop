@@ -183,9 +183,12 @@ FAULT_CATALOG: dict[str, FaultSpec] = {
         code="E_DEVICE_BUSY",
         category="DEVICE",
         default_message="Hardware device or COM port is locked or busy",
-        possible_causes=("Another HIL run holds the hardware lease", "Another serial monitor or GUI tool holds COM port"),
+        possible_causes=(
+            "Another HIL run holds the hardware lease",
+            "Another serial monitor, GUI tool, or orphaned dldtool.exe holds the COM port",
+        ),
         required_evidence=("lease_info", "port_error"),
-        recommended_action="Close external serial monitors or wait for the active hardware lease to release.",
+        recommended_action="Close external serial monitors, terminate any leftover dldtool.exe holding the COM port, or wait for the active hardware lease to release.",
         auto_recover_allowed=False,
         retryable=True,
         safe_to_retry=True,
@@ -429,7 +432,7 @@ FAULT_CATALOG: dict[str, FaultSpec] = {
         code="E_WORKSPACE_DIRTY_DEBUG",
         category="WORKSPACE",
         default_message="Uncleaned temporary debug instrumentation blocks Stage 6 acceptance",
-        possible_causes=("Debug Instrumentation Manifest still has uncleaned entries or temporary DEBUG_PORT override active"),
+        possible_causes=("Debug Instrumentation Manifest still has uncleaned entries or temporary DEBUG_PORT override active",),
         required_evidence=("manifest_status", "uncleaned_entries"),
         recommended_action="Complete Stage 5 cleanup of all temporary debug instrumentation and verify manifest before Stage 6.",
         auto_recover_allowed=False,
@@ -546,7 +549,14 @@ def make_error(
 def classify_cli_failure(skill: str, text: str, returncode: int | None = None) -> dict[str, Any]:
     """Classify a raw sub-skill error string into a structured fault dict."""
     low = (text or "").lower()
-    if "access is denied" in low or "permissionerror" in low or "拒绝访问" in low or "port busy" in low or "in use" in low:
+    if (
+        "access is denied" in low
+        or "createfile failed with error 5" in low
+        or "permissionerror" in low
+        or "拒绝访问" in low
+        or "port busy" in low
+        or "in use" in low
+    ):
         return make_error("E_DEVICE_BUSY", text)
     if "not found" in low or "no ppk2" in low or "no ch9114f" in low or "no device" in low:
         return make_error("E_DEVICE_NOT_FOUND", text)

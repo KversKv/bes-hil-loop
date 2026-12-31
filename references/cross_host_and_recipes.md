@@ -27,9 +27,10 @@ ssh mingyuanli@bsp01-starlit-star "export PATH=/opt/gcc-arm-none-eabi-10.3-2021.
 
 # 4. Capture PPK II waveform WITH atomic 100 ms PWRON boot in one shot (cold boot + 5 steady cycles)!
 # (CRITICAL: source mode resets Vsys OFF->ON, putting BES into PMU-OFF until PWRON 100 ms is pulsed!)
-& $PY $RUNNER ppk2-capture --mode source --vdd-mv 3800 --power-on-after-ms 50 --duration 9.0 --keep-power --unverified-logic --analyze-buckets 200 --boot-mode vsys-pwron --pwron-pin D0 --pwron-active high --pwron-ms 100
+# Omit --keep-power so Vsys cuts automatically after capture before offline window analysis.
+& $PY $RUNNER ppk2-capture --mode source --vdd-mv 3800 --power-on-after-ms 50 --duration 9.0 --unverified-logic --analyze-buckets 200 --boot-mode vsys-pwron --pwron-pin D0 --pwron-active high --pwron-ms 100
 
-# 5. Batch-zoom all 10 ms steps & sleep windows in ONE call (< 0.1 s in-process)
+# 5. Batch-zoom all 10 ms steps & sleep windows in ONE call (< 0.1 s in-process, includes p5/p25/median/p75/p95/p99)
 & $PY $RUNNER ppk2-windows --windows "step24=3962.5:3972.0,step48=3972.0:3982.0,sleep=4100:4900"
 
 # 6. Safe power-off when finished
@@ -44,6 +45,28 @@ When the AI agent runs on the **remote Linux SDK workspace** (for native `clangd
 
 > **Why VS Code Remote-SSH + Claude Code uses Topology 2 (NOT Topology 1)**:
 > Under VS Code Remote-SSH, the **Claude Code for VS Code** extension executes inside the **Remote Linux VS Code Server** (not on the Windows VDI desktop), even if Windows has the Linux code mounted as a Samba drive (`X:\`). Therefore `bash`, `make`, and `bes_hil_runner.py` all run on Linux and talk to Windows hardware through `win_lab_bridge.py` + SSH `RemoteForward`.
+
+### 2.0 One-Click Windows Bridge Deployment (`scripts/win_bridge_deploy.py` — Recommended)
+
+Instead of manually managing dependencies, ports, Bearer tokens, `~/.ssh/config` `RemoteForward`, stale processes, and background startup, run **one single zero-admin Python script** on Windows:
+
+```powershell
+# Interactive one-click deploy (auto-detects ~/.ssh/config hosts, allocates port, syncs token/port, starts background daemon & verifies /health)
+python "$env:USERPROFILE\.agents\skills\bes-hil-loop\scripts\win_bridge_deploy.py"
+
+# Non-interactive one-shot examples:
+python "$env:USERPROFILE\.agents\skills\bes-hil-loop\scripts\win_bridge_deploy.py" --ssh-host <linux-host> --port 18766 --yes
+python "$env:USERPROFILE\.agents\skills\bes-hil-loop\scripts\win_bridge_deploy.py" --ssh-host <linux-host> --sync-linux-skill --yes
+python "$env:USERPROFILE\.agents\skills\bes-hil-loop\scripts\win_bridge_deploy.py" --samba-root X:\ --yes
+
+# Lifecycle management (same script; reuses ~/.bes_hil_bridge.config.json):
+python "$env:USERPROFILE\.agents\skills\bes-hil-loop\scripts\win_bridge_deploy.py" status
+python "$env:USERPROFILE\.agents\skills\bes-hil-loop\scripts\win_bridge_deploy.py" restart   # Run after updating bes-hil-loop!
+python "$env:USERPROFILE\.agents\skills\bes-hil-loop\scripts\win_bridge_deploy.py" stop      # Safe-shutdown if energized, then stop
+python "$env:USERPROFILE\.agents\skills\bes-hil-loop\scripts\win_bridge_deploy.py" logs
+python "$env:USERPROFILE\.agents\skills\bes-hil-loop\scripts\win_bridge_deploy.py" doctor --probe-hw
+```
+> Built-in auto-reconnecting SSH reverse tunnel supervisor (`tunnel-watch`) is **enabled by default** whenever an SSH host is configured (persisted across `restart`; view its log via `logs --tunnel`). Pass `--no-tunnel` if you prefer VS Code Remote-SSH to own `RemoteForward` in `~/.ssh/config`, `--install-startup` for zero-admin Windows login auto-start, or `--foreground` for interactive console output.
 
 ### 2.1 Enterprise Setup: Windows VDI + Samba + VS Code Remote-SSH + Claude Code for VS Code
 
@@ -97,18 +120,19 @@ python3 $RUNNER boot-log --port COM4 --baud 921600 --duration 4.0 --vdd-mv 3800 
   --boot-mode vsys-pwron --pwron-pin D0 --pwron-active high --pwron-ms 100
 
 # 4. PPK II one-shot capture WITH atomic 100 ms PWRON boot + inline bucket analysis (covers cold boot + 5 cycles)
+# Omit --keep-power by default so Vsys cuts cleanly before offline analysis (add --keep-power ONLY if immediately followed by I2C/UART debug).
 # (Or pass --steady-cycles 5 --target-period-ms 1000 instead of --duration 9.0; use --boot-mode vsys-pwron-hold if needed!)
 python3 $RUNNER ppk2-capture --mode source --vdd-mv 3800 --power-on-after-ms 50 \
-  --duration 9.0 --keep-power --unverified-logic --analyze-buckets 200 \
+  --duration 9.0 --unverified-logic --analyze-buckets 200 \
   --boot-mode vsys-pwron --pwron-pin D0 --pwron-active high --pwron-ms 100
 
 # 4b. Power on Vsys + 100 ms PWRON boot (e.g. before I2C debug or serial-peek)
 python3 $RUNNER power --mode source --vdd-mv 3800 --state on --boot-mode vsys-pwron --pwron-pin D0 --pwron-active high --pwron-ms 100
 
-# 5. Batch-zoom into multiple exact ms slices in ONE call (runs in-process in Bridge in < 0.1 s!)
+# 5. Batch-zoom into multiple exact ms slices in ONE call (runs in-process in Bridge in < 0.1 s, includes p5/p25/median/p75/p95/p99!)
 python3 $RUNNER ppk2-windows --windows "step24=3962.5:3972.0,step48=3972.0:3982.0,step96=3982.0:3992.0,sleep=4100:4900"
-# Single window also runs in-process (~20 ms):
-python3 $RUNNER ppk2-window --start-ms 3962.5 --end-ms 3972.0
+# Single window (add --percentiles for p5/p25/median/p75/p95/p99 distribution):
+python3 $RUNNER ppk2-window --start-ms 3962.5 --end-ms 3972.0 --percentiles
 
 # 6. Passthrough to any allowlisted skill (CH9114F / I2C)
 python3 $RUNNER run ch9114f-gpio -- get D0
@@ -160,7 +184,7 @@ When `RESET` is not wired and only `PWRON` (`D0`) + PPK II `Vsys` (`source` mode
 1. **PPK II `source` Mode `set_mode` Reset & Missing `PWRON` Boot Pitfall (#1 Token Waster!)**:
    - `ppk2_cli.py capture --mode source` ALWAYS calls `driver.set_mode("source")`, which momentarily cuts PPK2 `VOUT` (`Vsys` → `0 V`).
    - Even if Stage 3 (`flash --reboot`) succeeded and booted the chip, starting Stage 4 `ppk2-capture --mode source` power-cycles `Vsys` and puts the BES chip back into **PMU-OFF standby (`~1–5 µA`)**!
-   - **Fix**: Always pass `--power on --keep-power` (or `--power-on-after-ms 50 --keep-power`) **AND `--pwron-pin <PIN> --pwron-active <high|low> --pwron-ms 100`** to `bes_hil_runner.py ppk2-capture`. `bes_hil_runner.py` watches for the new PPK2 session directory (proving `set_mode` + `settle_ms` finished) and atomically fires a **strict `100 ms` `PWRON` boot pulse**.
+   - **Fix**: Always pass `--power on` (or `--power-on-after-ms 50`) **AND `--pwron-pin <PIN> --pwron-active <high|low> --pwron-ms 100`** to `bes_hil_runner.py ppk2-capture` (omit `--keep-power` unless immediately followed by live I2C/UART inspection, so Vsys powers down cleanly before offline analysis). `bes_hil_runner.py` watches for the new PPK2 session directory (proving `set_mode` + `settle_ms` finished) and atomically fires a **strict `100 ms` `PWRON` boot pulse**.
    - If you ever forget `--pwron-pin` and see `< 0.05 mA` (`~1–5 µA`), `bes_hil_runner.py` now emits `pwron_boot_warning` immediately — do **NOT** modify firmware code before checking `PWRON` boot!
 2. **Confirm `PWRON` Polarity, Drive Voltage & Strictly `100 ms` Boot Width**:
    - Never assume active-low (`LOW`): some BES EVBs (e.g. `best1700`) use active-high `PWRON` (idle `level = 0` in Hi-Z). Driving `HIGH` blindly on a GND-tied pin would short the output; always confirm polarity in Stage 0 and inspect `ch9114f get <pin>`.
@@ -173,6 +197,12 @@ When `RESET` is not wired and only `PWRON` (`D0`) + PPK II `Vsys` (`source` mode
    - Across all BES chips, `DEBUG_PORT` selects the log UART, and **`DEBUG_PORT=1`** (without a special `UART1_IOMUX_INDEX` override) always routes logs through the multiplexed download port (which also shares physical pins with Analog I2C; long-press `PWRON` toggles UART0 ↔ I2C).
    - Never leave default `DEBUG_PORT=2` on a single-cable setup and guess an unconfirmed COM port (like `COM5`): `ports` includes PPK II CDC and unwired CH9114F channels.
    - Remove `DEBUG_PORT=1` for clean Stage 6 current measurements, and watch for USB-UART TX / I2C pull-up back-powering inflating µA sleep floors.
-5. **BES `noapp_test` Build Macros & Uncalibrated RC32K Drift**:
+5. **BES `noapp_test` vs `ibrt`/Complex App Post-Boot Power Measurement Settle Rule**:
+   - **Never measure power immediately upon DUT boot** — early boot inrush, clock/PMU calibration, flash init, and Bluetooth/RTOS startup invalidate current readings.
+   - **`noapp_test` (`--scenario noapp_test`)**: Must wait **at least `500 ms` after boot** before running the power test / starting the steady-state measurement window (`post_boot_settle_ms >= 500`).
+     - In firmware (`noapp_test`) or when slicing PPK2 steady-state windows, exclude at least the first `500 ms` after boot (or use `power --state on --pwron-pin D0 --post-boot-wait-ms 500` when booting before a separate `ppk2-capture --power unchanged` / power test).
+   - **`ibrt` or other complex applications (`--scenario ibrt` / `--scenario complex`)**: Default wait is **at least `1 s` (`1000 ms`) after boot**, and the AI **MUST proactively ask the user in Stage 0**:
+     1. Exact post-boot wait duration needed for the scenario to reach steady state (default `1000 ms`; e.g., `3000–10000 ms` for BT advertising/connection/sniff convergence);
+     2. Whether power measurement should gate on a specific UART log marker (`ready_log_pattern`, e.g., `boot-log --port <LOG_COM> --until "<MARKER>"` before triggering the power measurement window).
    - `CURRENT_TEST=1` sets `NOSTD ?= 1` (compiling `platform/main/nostd_main.c` which `#include "noapp_main.cpp"`), `SLEEP_TEST ?= 1`, `NO_TIMER ?= 1`, `DEBUG_PORT ?= 2`.
    - Use `hwtimer` (AON 32 kHz) for deep-sleep periodic wakeup and `hal_sys_timer_delay(MS_TO_TICKS(ms))` for active frequency steps. Uncalibrated internal RC32K typically runs ~2–4% off nominal (`1000 ms` → `~1034 ms`, `10 ms` → `~10.3 ms`).

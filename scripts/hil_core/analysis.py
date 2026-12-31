@@ -12,6 +12,9 @@ import statistics
 from typing import Any
 
 
+from .board_profile import resolve_post_boot_settle_ms
+
+
 # ---------------------------------------------------------------------------
 # P0-05: Physical Timing Verification (COMMAND_ONLY vs MEASURED vs UNVERIFIED)
 # ---------------------------------------------------------------------------
@@ -438,16 +441,23 @@ def detect_steady_state_start_ms(
          exceeds the trailing steady-state baseline (> max(3x median, +0.5 mA, 1.5x max)).
     """
     mc = contract or {}
+    scenario, post_boot_settle_ms = resolve_post_boot_settle_ms(mc)
+    ready_log_pattern = mc.get("ready_log_pattern")
     raw_start = mc.get("steady_state_start_ms", mc.get("warmup_ms", 0.0))
     if isinstance(raw_start, str) and raw_start.strip().lower() == "auto":
         auto_mode = True
-        floor_ms = float(mc.get("warmup_ms", 500.0) or 0.0)
+        floor_ms = max(float(mc.get("warmup_ms", 500.0) or 0.0), post_boot_settle_ms)
     else:
         floor_ms = float(raw_start or 0.0)
         auto_mode = bool(mc.get("auto_skip_cold_boot", True))
+        if auto_mode:
+            floor_ms = max(floor_ms, post_boot_settle_ms)
 
     info: dict[str, Any] = {
         "mode": "auto" if auto_mode else "fixed",
+        "scenario": scenario,
+        "post_boot_settle_ms": post_boot_settle_ms,
+        "ready_log_pattern": ready_log_pattern,
         "configured_start_ms": raw_start,
         "floor_ms": floor_ms,
         "effective_start_ms": floor_ms,

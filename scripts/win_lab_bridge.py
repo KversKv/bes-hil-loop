@@ -167,6 +167,7 @@ def make_handler(runtime: HardwareRuntime, max_concurrency: int = MAX_CONCURRENT
                 parsed = urllib.parse.urlsplit(self.path)
                 route = parsed.path
                 qs = urllib.parse.parse_qs(parsed.query)
+                runtime.supervisor.touch_activity(source=f"http_get:{route}", run_id=self.headers.get("X-Run-Id"))
 
                 if route == "/health":
                     self._send_json(HTTPStatus.OK, runtime.health())
@@ -209,6 +210,7 @@ def make_handler(runtime: HardwareRuntime, max_concurrency: int = MAX_CONCURRENT
                 res = runtime.emergency_stop(
                     reason=str(req.get("reason", "bridge_api_emergency_stop")),
                     source=str(req.get("source", "bridge_client")),
+                    ch9114f_port=req.get("ch9114f_port"),
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return
@@ -228,6 +230,7 @@ def make_handler(runtime: HardwareRuntime, max_concurrency: int = MAX_CONCURRENT
                     fname = self.headers.get("X-Filename", "firmware.bin")
                     expected_sha = self.headers.get("X-Sha256", "").strip().lower() or None
                     run_id = self.headers.get("X-Run-Id")
+                    runtime.supervisor.touch_activity(source="http_post:/upload", run_id=run_id)
                     res = runtime.stage_firmware_bytes(
                         body, filename=fname, expected_sha256=expected_sha, run_id=run_id
                     )
@@ -256,6 +259,7 @@ def make_handler(runtime: HardwareRuntime, max_concurrency: int = MAX_CONCURRENT
                 op_id = req.get("operation_id") or self.headers.get("X-Operation-Id")
                 idem_key = req.get("idempotency_key") or self.headers.get("X-Idempotency-Key")
                 lease_ctx = self._lease_ctx(req)
+                runtime.supervisor.touch_activity(source=f"http_post:{route}", run_id=run_id)
 
                 if route == "/run":
                     skill = str(req.get("skill", ""))
@@ -297,7 +301,11 @@ def make_handler(runtime: HardwareRuntime, max_concurrency: int = MAX_CONCURRENT
                     res = runtime.query_ppk2_windows(req, run_id=run_id)
                     self._send_json(HTTPStatus.OK, res)
                 elif route == "/safe-shutdown":
-                    res = runtime.safe_shutdown(vdd_mv=req.get("vdd_mv"), mode=req.get("mode"))
+                    res = runtime.safe_shutdown(
+                        vdd_mv=req.get("vdd_mv"),
+                        mode=req.get("mode"),
+                        ch9114f_port=req.get("ch9114f_port"),
+                    )
                     self._send_json(HTTPStatus.OK, res)
                 elif route == "/heartbeat":
                     res = runtime.supervisor.record_heartbeat(run_id=run_id)

@@ -136,6 +136,9 @@ DEFAULT_BOARD_PROFILE: dict[str, Any] = {
         "expected_fw_version_pattern": None,
     },
     "measurement_contract": {
+        "scenario": "noapp_test",  # "noapp_test" (>= 500 ms post-boot settle) | "ibrt" | "complex" (default >= 1000 ms)
+        "post_boot_settle_ms": None,  # None -> auto-default 500 ms for noapp_test, 1000 ms for ibrt/complex
+        "ready_log_pattern": None,  # Optional UART log marker for ibrt/complex scenarios
         "warmup_ms": 500.0,
         "duration_s": 5.0,
         "recommended_duration_s": None,
@@ -172,6 +175,34 @@ DEFAULT_BOARD_PROFILE: dict[str, Any] = {
         "allow_high_risk_ops": False,
     },
 }
+
+
+# Minimum / default post-boot settle times (ms) before power measurement
+MEASUREMENT_SCENARIOS = frozenset(("noapp_test", "ibrt", "complex"))
+NOAPP_TEST_MIN_POST_BOOT_SETTLE_MS = 500.0
+COMPLEX_DEFAULT_POST_BOOT_SETTLE_MS = 1000.0
+
+
+def resolve_post_boot_settle_ms(contract: dict[str, Any] | None = None) -> tuple[str, float]:
+    """Return `(scenario, effective_post_boot_settle_ms)`.
+
+    Policy:
+      - `noapp_test`: minimum 500 ms after boot before running power test / steady-state measurement.
+      - `ibrt` / `complex`: default 1000 ms (1 s) after boot (user may confirm custom wait or log marker).
+    """
+    mc = contract or {}
+    scenario = str(mc.get("scenario") or "noapp_test").strip().lower()
+    if scenario not in MEASUREMENT_SCENARIOS:
+        scenario = "complex"
+    raw_settle = mc.get("post_boot_settle_ms")
+    if raw_settle is None:
+        return scenario, (
+            NOAPP_TEST_MIN_POST_BOOT_SETTLE_MS if scenario == "noapp_test" else COMPLEX_DEFAULT_POST_BOOT_SETTLE_MS
+        )
+    settle_ms = float(raw_settle)
+    if scenario == "noapp_test":
+        settle_ms = max(NOAPP_TEST_MIN_POST_BOOT_SETTLE_MS, settle_ms)
+    return scenario, max(0.0, settle_ms)
 
 
 def normalize_pin_name(pin: str | int) -> str:
@@ -305,6 +336,22 @@ def validate_board_profile(profile: dict[str, Any]) -> dict[str, Any]:
 
     # Measurement contract sanity
     mc = merged["measurement_contract"]
+    scenario = str(mc.get("scenario") or "noapp_test").strip().lower()
+    if scenario not in MEASUREMENT_SCENARIOS:
+        raise HILRuntimeError(
+            "E_AUTH_POLICY_DENIED",
+            f"measurement_contract.scenario must be one of {sorted(MEASUREMENT_SCENARIOS)}, got {scenario!r}",
+        )
+    mc["scenario"] = scenario
+    if mc.get("post_boot_settle_ms") is not None:
+        pb_ms = float(mc["post_boot_settle_ms"])
+        if pb_ms < 0:
+            raise HILRuntimeError("E_AUTH_POLICY_DENIED", "measurement_contract.post_boot_settle_ms must be >= 0")
+        if scenario == "noapp_test" and pb_ms < NOAPP_TEST_MIN_POST_BOOT_SETTLE_MS:
+            raise HILRuntimeError(
+                "E_AUTH_POLICY_DENIED",
+                f"noapp_test requires post_boot_settle_ms >= {NOAPP_TEST_MIN_POST_BOOT_SETTLE_MS:.0f} ms (got {pb_ms} ms)",
+            )
     if float(mc["duration_s"]) <= 0:
         raise HILRuntimeError("E_AUTH_POLICY_DENIED", "measurement_contract.duration_s must be > 0")
     if mc.get("recommended_duration_s") is not None and float(mc["recommended_duration_s"]) <= 0:

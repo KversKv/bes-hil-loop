@@ -436,7 +436,13 @@ class MockHardwareClient:
             }
         )
 
-    def emergency_stop(self, *, reason: str = "operator", source: str = "mock") -> dict[str, Any]:
+    def emergency_stop(
+        self,
+        *,
+        reason: str = "operator",
+        source: str = "mock",
+        ch9114f_port: str | None = None,
+    ) -> dict[str, Any]:
         if self.scenario == "unsafe_unknown":
             return self._tag(
                 {
@@ -447,6 +453,7 @@ class MockHardwareClient:
                         "manual_inspection_required": True,
                         "reason": reason,
                         "source": source,
+                        "ch9114f_port": ch9114f_port,
                     },
                     "error": make_error("E_SAFETY_UNSAFE_UNKNOWN", "Simulated safe shutdown failure"),
                 }
@@ -457,9 +464,104 @@ class MockHardwareClient:
                 "safety": {
                     "safe_state": "SAFE_COMMAND_ONLY",
                     "vsys_off_verification": "COMMAND_ONLY",
+                    "gpio_hiz_verification": "REGISTER_READBACK",
                     "manual_inspection_required": False,
                     "reason": reason,
                     "source": source,
+                    "ch9114f_port": ch9114f_port,
+                },
+            }
+        )
+
+    def heartbeat(self, run_id: str | None = None) -> dict[str, Any]:
+        return self._tag({"ok": True, "ts": time.time(), "run_id": run_id, "emergency_active": False})
+
+    def bind_approval(self, approval: Stage0Approval, board_profile: dict[str, Any] | None = None) -> dict[str, Any]:
+        if board_profile is not None:
+            self.board_profile = validate_board_profile(board_profile)
+            self.policy.profile = self.board_profile
+        self.policy.approval = approval
+        return self._tag({"ok": True, "approval": approval.to_dict(), "board_profile_id": self.board_profile.get("profile_id")})
+
+    def op_status(self, *, operation_id: str | None = None, idempotency_key: str | None = None) -> dict[str, Any]:
+        return self._tag(
+            {
+                "ok": True,
+                "operation": {
+                    "operation_id": operation_id or f"mock_op_{uuid.uuid4().hex[:8]}",
+                    "idempotency_key": idempotency_key,
+                    "state": "SUCCEEDED",
+                },
+            }
+        )
+
+    def lease_acquire(self, req: dict[str, Any]) -> dict[str, Any]:
+        now = time.time()
+        ttl = float(req.get("ttl_s", 600.0))
+        return self._tag(
+            {
+                "ok": True,
+                "lease": {
+                    "resource_group": str(req.get("resource_group", "default_bench")),
+                    "lease_id": f"mock_lease_{uuid.uuid4().hex[:8]}",
+                    "run_id": str(req.get("run_id", "mock_run")),
+                    "fencing_token": 1,
+                    "acquired_at": now,
+                    "renewed_at": now,
+                    "expires_at": now + ttl,
+                    "state": "ACTIVE",
+                    "expired": False,
+                    "ttl_remaining_s": round(ttl, 2),
+                },
+            }
+        )
+
+    def lease_renew(self, req: dict[str, Any]) -> dict[str, Any]:
+        now = time.time()
+        ttl = float(req.get("ttl_s", 600.0))
+        return self._tag(
+            {
+                "ok": True,
+                "lease": {
+                    "resource_group": str(req.get("resource_group", "default_bench")),
+                    "lease_id": str(req.get("lease_id", "mock_lease")),
+                    "fencing_token": int(req.get("fencing_token", 1)),
+                    "renewed_at": now,
+                    "expires_at": now + ttl,
+                    "state": "ACTIVE",
+                    "expired": False,
+                    "ttl_remaining_s": round(ttl, 2),
+                },
+            }
+        )
+
+    def lease_release(self, req: dict[str, Any]) -> dict[str, Any]:
+        return self._tag(
+            {
+                "ok": True,
+                "released": True,
+                "lease": {
+                    "resource_group": str(req.get("resource_group", "default_bench")),
+                    "lease_id": req.get("lease_id"),
+                    "fencing_token": req.get("fencing_token"),
+                    "state": "RELEASED",
+                    "convergence_status": "CONVERGED",
+                },
+            }
+        )
+
+    def lease_status(self, resource_group: str | None = None) -> dict[str, Any]:
+        return self._tag({"ok": True, "leases": []})
+
+    def lease_clear_quarantine(self, resource_group: str = "default_bench", note: str = "") -> dict[str, Any]:
+        return self._tag(
+            {
+                "ok": True,
+                "lease": {
+                    "resource_group": resource_group,
+                    "state": "RELEASED",
+                    "convergence_status": "CONVERGED",
+                    "notes": f"quarantine_cleared: {note}",
                 },
             }
         )

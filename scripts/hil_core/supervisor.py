@@ -17,6 +17,8 @@ Honesty & physical boundary rules:
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 import threading
 import time
@@ -24,6 +26,84 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .envelope import redact_secrets
+
+
+def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_s: float = 2.0) -> str:
+    """Terminate a subprocess AND its entire child process tree (e.g. python -> dldtool.exe).
+
+    On Windows, bare `proc.terminate()` / `proc.kill()` only terminates the direct child
+    and leaves grandchildren like `dldtool.exe` alive holding COM ports (`Access is denied`).
+    Uses `taskkill /F /T /PID <pid>` on Windows and `os.killpg` on POSIX.
+    """
+    if proc.poll() is not None:
+        return "already_exited"
+
+    pid = proc.pid
+    action = "terminated"
+    if os.name == "nt":
+        tree_killed = False
+        try:
+            tk = subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=max(3.0, grace_s + 2.0),
+                shell=False,
+            )
+            tree_killed = tk.returncode == 0
+            if tree_killed:
+                action = "tree_killed"
+        except (OSError, subprocess.TimeoutExpired):
+            tree_killed = False
+
+        try:
+            proc.wait(timeout=grace_s)
+            return action
+        except subprocess.TimeoutExpired:
+            pass
+
+        # Fallback if taskkill was unavailable or process lingered
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=min(1.0, grace_s))
+                return "terminated"
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                return "killed"
+        except OSError as exc:
+            return f"terminate_error:{exc}"
+    else:
+        try:
+            pgid = os.getpgid(pid)
+            if pgid == pid:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=grace_s)
+                return "tree_terminated" if pgid == pid else "terminated"
+            except subprocess.TimeoutExpired:
+                if pgid == pid:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                return "tree_killed" if pgid == pid else "killed"
+        except OSError:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+                return "killed"
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return f"terminate_error:{exc}"
 
 
 class SubprocessRegistry:
@@ -46,27 +126,16 @@ class SubprocessRegistry:
             return len(self._procs)
 
     def terminate_all(self, grace_s: float = 2.0) -> list[dict[str, Any]]:
-        """Forcefully terminate all running hardware subprocesses (non-blocking preemption)."""
+        """Forcefully terminate all running hardware subprocess trees (non-blocking preemption)."""
         with self._lock:
             items = list(self._procs.items())
         terminated: list[dict[str, Any]] = []
         for pid, (proc, label) in items:
-            entry: dict[str, Any] = {"pid": pid, "label": label, "action": "already_exited"}
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=grace_s)
-                        entry["action"] = "terminated"
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        try:
-                            proc.wait(timeout=1.0)
-                        except subprocess.TimeoutExpired:
-                            pass
-                        entry["action"] = "killed"
-                except OSError as exc:
-                    entry["action"] = f"terminate_error:{exc}"
+            entry: dict[str, Any] = {
+                "pid": pid,
+                "label": label,
+                "action": terminate_process_tree(proc, grace_s=grace_s),
+            }
             for pipe in (proc.stdout, proc.stderr, proc.stdin):
                 if pipe is not None:
                     try:
@@ -125,6 +194,16 @@ class SafetySupervisor:
         with self._audit_lock:
             with open(self.audit_log_path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
+            # Keep audit.jsonl bounded (~256 KB / latest 300 entries) so Results/ never grows unboundedly
+            try:
+                if self.audit_log_path.stat().st_size > 262_144:
+                    lines = self.audit_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    tail = lines[-300:]
+                    tmp = self.audit_log_path.with_suffix(".jsonl.tmp")
+                    tmp.write_text("\n".join(tail) + "\n", encoding="utf-8")
+                    tmp.replace(self.audit_log_path)
+            except OSError:
+                pass
 
     def bind_callbacks(
         self,
@@ -154,6 +233,14 @@ class SafetySupervisor:
         if self._watchdog_thread is not None:
             self._watchdog_thread.join(timeout=2.0)
 
+    def touch_activity(self, *, source: str = "activity", run_id: str | None = None) -> None:
+        """Refresh liveness heartbeat on any authenticated client/runtime activity."""
+        now = time.time()
+        with self._state_lock:
+            self._last_heartbeat = now
+            if run_id:
+                self._active_run_id = run_id
+
     def record_heartbeat(self, run_id: str | None = None) -> dict[str, Any]:
         now = time.time()
         with self._state_lock:
@@ -178,6 +265,10 @@ class SafetySupervisor:
             if energized:
                 if self._power_on_since is None:
                     self._power_on_since = now
+                # Refresh heartbeat when an active command energizes the DUT so an
+                # earlier idle period (while un-energized) never causes an immediate
+                # false heartbeat_timeout_s kill seconds into a new flash/capture.
+                self._last_heartbeat = now
                 self._last_vdd_mv = vdd_mv
                 self._last_power_mode = mode
                 self._safe_state = "ENERGIZED"
@@ -208,7 +299,13 @@ class SafetySupervisor:
             return self.emergency_stop(reason=trigger_reason, source="watchdog")
         return None
 
-    def emergency_stop(self, *, reason: str, source: str = "user") -> dict[str, Any]:
+    def emergency_stop(
+        self,
+        *,
+        reason: str,
+        source: str = "user",
+        gpio_hiz_override: Callable[[], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Preempt active workflow, terminate child hardware CLIs, cut Vsys, release GPIOs to Hi-Z, and quarantine."""
         self._emergency_event.set()
         ts = time.time()
@@ -227,9 +324,10 @@ class SafetySupervisor:
 
         # 3. Release GPIOs to Hi-Z first (prevents active key hold / back-power)
         gpio_res: dict[str, Any] = {"ok": False, "verification": "UNVERIFIED", "error": "no gpio callback"}
-        if self._gpio_hiz_fn is not None:
+        hiz_cb = gpio_hiz_override or self._gpio_hiz_fn
+        if hiz_cb is not None:
             try:
-                gpio_res = self._gpio_hiz_fn()
+                gpio_res = hiz_cb()
             except Exception as exc:
                 gpio_res = {"ok": False, "verification": "UNVERIFIED", "error": str(exc)}
 

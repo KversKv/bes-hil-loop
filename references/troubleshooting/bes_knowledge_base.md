@@ -174,3 +174,14 @@ Structured field engineering experience for BES SoCs and PPK II / CH9114F / dldt
   2. **Do not blame flash first**: Once SHA-256 changed and `dldtool` succeeded, identify which firmware variable changes behavior or verify via `boot-log` instead of re-flashing blindly.
   3. **`USER_EXISTING` ≠ hardware-verified**: Pre-existing workspace edits captured by `baseline` are protected from deletion, not proven working on silicon — audit them as part of root cause.
 - **Verification Status**: `FIELD_VERIFIED`.
+
+---
+
+## KB-012: `noapp_test` + `CURRENT_TEST=1` Multi-Frequency WFI / Maxpower Sweep Hygiene
+
+- **Symptom**: Agent spends 15–25 turns repeatedly grepping `config/noapp_test/target.mk`, `platform/main/noapp_main.cpp`, and `tests/hwtest/` one file at a time, then compiles 6 variants in 6 separate turns.
+- **Fast Pattern**:
+  1. Inspect macro switches in **one compound grep** (`grep -rnE "CURRENT_TEST|MAX_POWER|SYSFREQ|HWTEST|DEBUG_PORT" config/noapp_test/target.mk platform/main/noapp_main.cpp | head -n 80`) instead of dumping full 12 KB Makefiles.
+  2. When enabling `CPU_MAX_POWER_TEST=1` on trimmed SDKs, check `tests/hwtest/` existence in the same one-shot probe before building so missing optional hwtest sources don't trigger multi-turn compile failures.
+  3. Build all frequency/mode variants in **one shell loop** using isolated output directories (`O=out/wfi_24m`, `O=out/max_96m`, etc.), then execute all variants in **one** `bes_hil_runner.py run-matrix --summary` call.
+- **Verification Status**: `FIELD_VERIFIED`.

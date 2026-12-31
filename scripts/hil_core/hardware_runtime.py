@@ -30,7 +30,12 @@ from typing import Any
 
 from . import PROTOCOL_VERSION, RUNTIME_VERSION
 from .analysis import classify_boot_status, extract_physical_timing
-from .board_profile import DEFAULT_BOARD_PROFILE, validate_board_profile
+from .board_profile import (
+    DEFAULT_BOARD_PROFILE,
+    NOAPP_TEST_MIN_POST_BOOT_SETTLE_MS,
+    resolve_post_boot_settle_ms,
+    validate_board_profile,
+)
 from .envelope import redact_secrets
 from .errors import HILRuntimeError, classify_cli_failure, make_error
 from .idempotency import OperationLedger
@@ -46,7 +51,7 @@ from .policy import (
     ensure_path_within_roots,
     validate_safe_upload_filename,
 )
-from .supervisor import SafetySupervisor
+from .supervisor import SafetySupervisor, terminate_process_tree
 
 SKILL_CLI_MAP: dict[str, str] = {
     "bes-download": "bes-download/scripts/bes_download_cli.py",
@@ -57,6 +62,24 @@ SKILL_CLI_MAP: dict[str, str] = {
 }
 
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024  # 64 MB
+STAGED_LATEST_FILENAME = "staged_latest.bin"
+PPK2_LATEST_DIRNAME = "PPK2_latest"
+
+
+def _rmtree_best_effort(path: Path) -> None:
+    """Remove a directory tree on Windows/POSIX with brief retries for transient locks."""
+    for attempt in range(4):
+        try:
+            if not path.exists():
+                return
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt >= 3:
+                return
+            time.sleep(0.05)
 
 
 def auto_detect_skills_dir(explicit: str | None, workdir: Path) -> Path:
@@ -173,6 +196,7 @@ class HardwareRuntime:
         # Atomic per-operation lock (distinct from task-level cross-process lease!)
         self._hw_lock = threading.Lock()
         self._artifact_lock = threading.Lock()
+        self._last_ch9114f_port: str | None = None
 
         pwr_cfg = self.board_profile["power"]
         safe_cfg = self.board_profile["safety_policy"]
@@ -297,29 +321,31 @@ class HardwareRuntime:
         timeout: float,
     ) -> tuple[int, str, str, bool]:
         """Execute a subprocess with shell=False, registered in SafetySupervisor for preemption."""
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(self.workdir),
-            env=self._build_env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            shell=False,
-        )
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(self.workdir),
+            "env": self._build_env(),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "shell": False,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         self.supervisor.subprocesses.register(proc, label)
         timed_out = False
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
+            # Kill entire process tree (e.g. python -> dldtool.exe) so COM ports never stay locked!
+            terminate_process_tree(proc, grace_s=2.0)
             try:
-                proc.terminate()
                 stdout, stderr = proc.communicate(timeout=2.0)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                stdout, stderr = proc.communicate(timeout=2.0)
+                stdout, stderr = "", ""
         finally:
             self.supervisor.subprocesses.unregister(proc)
         return int(proc.returncode or 0), stdout or "", stderr or "", timed_out
@@ -385,12 +411,7 @@ class HardwareRuntime:
                 try:
                     proc.wait(timeout=6.0)
                 except subprocess.TimeoutExpired:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
+                    terminate_process_tree(proc, grace_s=2.0)
             finally:
                 self.supervisor.subprocesses.unregister(proc)
                 if power_off:
@@ -540,13 +561,38 @@ class HardwareRuntime:
                 "stderr": stderr.strip() if stderr else "",
             }
             if not ok:
-                msg = (
-                    (parsed.get("error") if isinstance(parsed, dict) else None)
-                    or res["stderr"]
-                    or (stdout[:300] if stdout else f"{skill} failed (rc={rc})")
-                )
-                res["error"] = str(msg)
-                res["error_detail"] = classify_cli_failure(skill, str(msg), rc)
+                if self.supervisor.is_emergency_active():
+                    snap = self.supervisor.snapshot()
+                    erec = snap.get("emergency_record") or {}
+                    ereason = erec.get("reason") or "safety emergency stop active"
+                    esrc = erec.get("source") or "supervisor"
+                    msg = f"{skill} interrupted by emergency-stop ({esrc}: {ereason})"
+                    res["error"] = msg
+                    res["interrupted_by_emergency_stop"] = True
+                    res["emergency_record"] = erec
+                    res["error_detail"] = make_error(
+                        "E_SAFETY_EMERGENCY_STOP",
+                        msg,
+                        details={"skill": skill, "returncode": rc, "emergency_record": erec},
+                    )
+                else:
+                    diag_lines: list[str] = []
+                    if isinstance(parsed, dict):
+                        diag = parsed.get("diagnosis")
+                        if isinstance(diag, dict) and isinstance(diag.get("error_lines"), list):
+                            diag_lines = [str(x).strip() for x in diag["error_lines"] if str(x).strip()]
+                    base_msg = (
+                        (parsed.get("error") if isinstance(parsed, dict) else None)
+                        or res["stderr"]
+                        or (stdout[:300] if stdout else f"{skill} failed (rc={rc})")
+                    )
+                    if diag_lines:
+                        diag_summary = "; ".join(diag_lines[:3])
+                        msg = f"{base_msg} ({diag_summary})" if diag_summary not in str(base_msg) else str(base_msg)
+                    else:
+                        msg = str(base_msg)
+                    res["error"] = msg
+                    res["error_detail"] = classify_cli_failure(skill, msg, rc)
             return res
 
         if need_lock:
@@ -560,10 +606,14 @@ class HardwareRuntime:
 
     def _resolve_ch9114f_port(self, cfg_port: str | None = None) -> str | None:
         """Resolve explicit CH9114F COM port (needed in VDI serial-port passthrough without USB VID/PID)."""
+        explicit = str(cfg_port).strip() if cfg_port is not None else ""
+        if explicit and explicit.lower() != "auto":
+            self._last_ch9114f_port = explicit
+            return explicit
         for candidate in (
-            cfg_port,
             os.environ.get("BES_HIL_CH9114F_PORT"),
             (self.board_profile.get("devices", {}).get("gpio", {}) or {}).get("port"),
+            self._last_ch9114f_port,
         ):
             if candidate is None:
                 continue
@@ -578,13 +628,13 @@ class HardwareRuntime:
             return [*base_args, "--port", port]
         return list(base_args)
 
-    def _emergency_gpio_hiz(self) -> dict[str, Any]:
+    def _emergency_gpio_hiz(self, cfg_port: str | None = None) -> dict[str, Any]:
         pins = self.board_profile["gpio_control"].get("safe_release_pins", ["D0", "D1", "D6", "D7"])
         pin_csv = ",".join(pins)
         try:
             res = self._raw_exec_skill(
                 "ch9114f-gpio",
-                self._ch9114f_cmd(["set-many", "--hiz", pin_csv]),
+                self._ch9114f_cmd(["set-many", "--hiz", pin_csv], cfg_port),
                 timeout=10.0,
                 hold_lock=False,
             )
@@ -593,6 +643,7 @@ class HardwareRuntime:
             return {
                 "ok": confirmed,
                 "pins": pins,
+                "port": (parsed.get("port") if isinstance(parsed, dict) else None) or self._resolve_ch9114f_port(cfg_port),
                 "verification": "REGISTER_READBACK" if confirmed else "UNSAFE_UNKNOWN",
                 "raw": res,
             }
@@ -622,8 +673,15 @@ class HardwareRuntime:
         except Exception as exc:
             return {"ok": False, "verification": "UNSAFE_UNKNOWN", "error": str(exc)}
 
-    def emergency_stop(self, *, reason: str = "operator_requested", source: str = "api") -> dict[str, Any]:
-        rec = self.supervisor.emergency_stop(reason=reason, source=source)
+    def emergency_stop(
+        self,
+        *,
+        reason: str = "operator_requested",
+        source: str = "api",
+        ch9114f_port: str | None = None,
+    ) -> dict[str, Any]:
+        gpio_override = (lambda: self._emergency_gpio_hiz(ch9114f_port)) if ch9114f_port else None
+        rec = self.supervisor.emergency_stop(reason=reason, source=source, gpio_hiz_override=gpio_override)
         return {
             "ok": rec["safe_state"] != "UNSAFE_UNKNOWN",
             "emergency_stop": rec,
@@ -655,6 +713,7 @@ class HardwareRuntime:
         expected_sha256: str | None = None,
         run_id: str | None = None,
     ) -> dict[str, Any]:
+        self.supervisor.touch_activity(source="stage_firmware", run_id=run_id)
         if len(raw) > MAX_UPLOAD_BYTES:
             raise HILRuntimeError(
                 "E_AUTH_POLICY_DENIED",
@@ -671,12 +730,10 @@ class HardwareRuntime:
                 http_status=400,
             )
         artifact_id = f"art_{time.strftime('%Y%m%d_%H%M%S')}_{actual_sha[:10]}_{uuid.uuid4().hex[:4]}"
-        staged_name = f"{artifact_id}__{safe_name}"
-        target = ensure_path_within_roots(self.staging_dir / staged_name, [self.staging_dir], label="staging_path")
-        tmp = self.staging_dir / f".{staged_name}.tmp"
-        tmp.write_bytes(raw)
-        tmp.replace(target)
-
+        target = ensure_path_within_roots(
+            self.staging_dir / STAGED_LATEST_FILENAME, [self.staging_dir], label="staging_path"
+        )
+        tmp = self.staging_dir / f".{STAGED_LATEST_FILENAME}.tmp"
         rec = {
             "artifact_id": artifact_id,
             "run_id": run_id,
@@ -687,9 +744,21 @@ class HardwareRuntime:
             "uploaded_at": time.time(),
         }
         with self._artifact_lock:
-            idx = self._load_artifacts_index()
-            idx[artifact_id] = rec
-            self._save_artifacts_index(idx)
+            tmp.write_bytes(raw)
+            tmp.replace(target)
+            # Full-replacement staging: prune any previous/legacy files so only staged_latest.bin remains
+            for stale in self.staging_dir.iterdir():
+                if stale.name in (STAGED_LATEST_FILENAME, tmp.name):
+                    continue
+                try:
+                    if stale.is_dir():
+                        _rmtree_best_effort(stale)
+                    else:
+                        stale.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            # Keep only the single latest artifact entry in artifacts.json
+            self._save_artifacts_index({artifact_id: rec})
 
         self.supervisor.audit("artifact_staged", rec)
         return {
@@ -700,6 +769,44 @@ class HardwareRuntime:
             "size": len(raw),
             "sha256": actual_sha,
         }
+
+    def _clear_ppk2_sessions(self) -> None:
+        """Delete previous PPK2_* session directories under Results/ before starting a new capture."""
+        results_dir = self.workdir / "Results"
+        if not results_dir.is_dir():
+            return
+        for p in list(results_dir.glob("PPK2_*")):
+            if p.is_dir():
+                _rmtree_best_effort(p)
+
+    def _consolidate_latest_ppk2_session(self, parsed: Any = None) -> Path | None:
+        """Ensure Results/ contains at most ONE PPK2 session directory, normalized to PPK2_latest."""
+        results_dir = self.workdir / "Results"
+        if not results_dir.is_dir():
+            return None
+        dirs = [p for p in results_dir.glob("PPK2_*") if p.is_dir()]
+        if not dirs:
+            return None
+        latest_dir = results_dir / PPK2_LATEST_DIRNAME
+        dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        newest = dirs[0]
+        if newest.resolve() != latest_dir.resolve():
+            if latest_dir.exists():
+                _rmtree_best_effort(latest_dir)
+            try:
+                newest.replace(latest_dir)
+            except OSError:
+                try:
+                    shutil.move(str(newest), str(latest_dir))
+                except OSError:
+                    latest_dir = newest
+        for other in dirs:
+            if other.exists() and other.resolve() != latest_dir.resolve():
+                _rmtree_best_effort(other)
+        if isinstance(parsed, dict) and latest_dir.is_dir():
+            if "session_dir" in parsed:
+                parsed["session_dir"] = str(latest_dir.resolve())
+        return latest_dir if latest_dir.is_dir() else None
 
     def stage_local_firmware(self, local_path: Path, *, remote_name: str | None = None, run_id: str | None = None) -> dict[str, Any]:
         p = Path(local_path).expanduser().resolve()
@@ -832,6 +939,7 @@ class HardwareRuntime:
         run_id: str | None = None,
     ) -> dict[str, Any]:
         """Batch-query multiple PPK2 windows in a single call with one CaptureReader open."""
+        self.supervisor.touch_activity(source="ppk2_windows", run_id=run_id)
         windows = cfg.get("windows")
         if not isinstance(windows, list) or not windows:
             raise HILRuntimeError("E_AUTH_POLICY_DENIED", "'windows' must be a non-empty list of {start_ms, end_ms}")
@@ -909,6 +1017,7 @@ class HardwareRuntime:
         idempotency_key: str | None = None,
         lease_ctx: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        self.supervisor.touch_activity(source=f"run_skill:{skill}", run_id=run_id)
         subcmd, is_ro = self.policy.validate_skill_command(skill, args)
         if not is_ro:
             self._check_not_emergency()
@@ -934,7 +1043,17 @@ class HardwareRuntime:
                 }
 
         self.supervisor.audit("run_skill", {"skill": skill, "subcommand": subcmd, "is_read_only": is_ro, "run_id": run_id})
-        res = self._raw_exec_skill(skill, args, timeout=timeout, hold_lock=hold_lock)
+        exec_args = list(args)
+        is_ppk2_capture = skill == "ppk2-debug" and subcmd == "capture"
+        if is_ppk2_capture:
+            results_dir = self.workdir / "Results"
+            results_dir.mkdir(parents=True, exist_ok=True)
+            if "--out-dir" not in exec_args:
+                exec_args.extend(["--out-dir", str(results_dir / PPK2_LATEST_DIRNAME)])
+            self._clear_ppk2_sessions()
+        res = self._raw_exec_skill(skill, exec_args, timeout=timeout, hold_lock=hold_lock)
+        if is_ppk2_capture:
+            self._consolidate_latest_ppk2_session(res.get("parsed"))
 
         # Update supervisor power tracking if ppk2 power/capture
         if skill == "ppk2-debug" and res.get("ok"):
@@ -970,6 +1089,7 @@ class HardwareRuntime:
         lease_ctx: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._check_not_emergency()
+        self.supervisor.touch_activity(source="flash", run_id=run_id)
         self.policy.check_approval("flash")
         self._validate_lease_context(lease_ctx, is_read_only=False)
 
@@ -1231,6 +1351,7 @@ class HardwareRuntime:
                                     cycle_off_ms=0,
                                     timeout=25.0,
                                 )
+                                t_vsys_up = time.monotonic()
                                 steps.append({"step": "ppk2_power_hold_on", "result": r_on})
                                 time.sleep(pwron_ms / 1000.0)
                                 r_rel = self._raw_exec_skill(
@@ -1239,6 +1360,15 @@ class HardwareRuntime:
                                     timeout=10.0,
                                     hold_lock=False,
                                 )
+                                hold_elapsed_ms = round((time.monotonic() - t_vsys_up) * 1000.0, 2)
+                                if isinstance(r_rel.get("parsed"), dict):
+                                    r_rel["parsed"]["width_ms_measured"] = hold_elapsed_ms
+                                if hold_elapsed_ms >= 500.0:
+                                    warnings.append(
+                                        f"vsys-pwron-hold kept PWRON asserted for ~{hold_elapsed_ms:.0f} ms after Vsys rose "
+                                        f"(requested {pwron_ms} ms); >=500-1000 ms can trigger BES PWRKEY long-press / 'Switch to I2C'. "
+                                        "Avoid `--no-inprocess` on win_lab_bridge.py so CH9114F release runs in-process (~15 ms)."
+                                    )
                                 steps.append({"step": "pwron_release_hiz", "result": r_rel})
                                 pwron_res = r_rel
                                 t_flash.join(timeout=timeout + 20.0)
@@ -1334,7 +1464,11 @@ class HardwareRuntime:
                         flash_res = flash_holder.get("res", {"ok": False, "error": "Flash thread did not complete before timeout"})
                         steps.append({"step": "bes_download_flash", "result": flash_res})
 
-                    if not flash_res.get("ok") and mode == "vsys-pwron":
+                    interrupted_by_estop = bool(
+                        not flash_res.get("ok")
+                        and (flash_res.get("interrupted_by_emergency_stop") or self.supervisor.is_emergency_active())
+                    )
+                    if not flash_res.get("ok") and mode == "vsys-pwron" and not interrupted_by_estop:
                         raw_err = json.dumps(flash_res, ensure_ascii=False).lower()
                         if any(tok in raw_err for tok in ("sync", "timeout", "waiting_sync")):
                             warnings.append(
@@ -1359,14 +1493,34 @@ class HardwareRuntime:
                         "warnings": warnings,
                         "operation_id": op_rec["operation_id"],
                     }
+                    if interrupted_by_estop:
+                        snap = self.supervisor.snapshot()
+                        erec = snap.get("emergency_record") or {}
+                        out["interrupted_by_emergency_stop"] = True
+                        out["safety"] = snap
+                        out["error"] = make_error(
+                            "E_SAFETY_EMERGENCY_STOP",
+                            str(flash_res.get("error") or f"Flash interrupted by emergency-stop ({erec.get('reason', 'unknown')})"),
+                            details={"emergency_record": erec},
+                        )
                     if warnings:
                         out["pwron_warning"] = warnings[0]
 
+            finish_err = None
+            if not out.get("ok"):
+                fl_detail = out.get("flash", {}).get("error_detail") if isinstance(out.get("flash"), dict) else None
+                if isinstance(out.get("error"), dict):
+                    finish_err = out["error"]
+                elif isinstance(fl_detail, dict) and fl_detail.get("code"):
+                    finish_err = fl_detail
+                    out["error"] = fl_detail
+                else:
+                    finish_err = make_error("E_FLASH_FAILED", str(out.get("flash", {}).get("error") or "Flash failed"))
             self.ledger.finish(
                 op_rec["operation_id"],
                 state="SUCCEEDED" if out.get("ok") else "FAILED",
                 result=out,
-                error=None if out.get("ok") else make_error("E_FLASH_FAILED", str(out.get("flash", {}).get("error") or "Flash failed")),
+                error=finish_err,
             )
             return out
         except Exception as exc:
@@ -1383,6 +1537,7 @@ class HardwareRuntime:
         lease_ctx: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         state = str(cfg["state"])
+        self.supervisor.touch_activity(source=f"power:{state}", run_id=run_id)
         if state != "off":
             self._check_not_emergency()
             self.policy.check_approval("power")
@@ -1402,6 +1557,9 @@ class HardwareRuntime:
         pwron_active = str(cfg.get("pwron_active", self.board_profile["gpio_control"]["pwron"]["active"]))
         pwron_ms = int(cfg.get("pwron_ms", self.board_profile["gpio_control"]["pwron"]["default_ms"]))
         pwron_delay_ms = int(cfg.get("pwron_delay_ms", self.board_profile["gpio_control"]["pwron"]["delay_after_vsys_ms"]))
+        post_boot_wait_ms = float(cfg.get("post_boot_wait_ms") or 0.0)
+        if post_boot_wait_ms < 0:
+            raise HILRuntimeError("E_AUTH_POLICY_DENIED", "post_boot_wait_ms must be >= 0")
         warnings: list[str] = []
         if state == "on" and pwron_pin:
             pwron_pin = self.policy.validate_gpio_pin(pwron_pin)
@@ -1447,6 +1605,7 @@ class HardwareRuntime:
                         hold_lock=False,
                     )
                     r_pow = self._raw_exec_skill("ppk2-debug", ppk_cmd, timeout=25.0, hold_lock=False)
+                    t_vsys_up = time.monotonic()
                     if r_pow.get("ok"):
                         self.supervisor.note_power_state(energized=True, vdd_mv=vdd_mv, mode=mode)
                     time.sleep(pwron_ms / 1000.0)
@@ -1456,6 +1615,15 @@ class HardwareRuntime:
                         timeout=10.0,
                         hold_lock=False,
                     )
+                    hold_elapsed_ms = round((time.monotonic() - t_vsys_up) * 1000.0, 2)
+                    if isinstance(r_rel.get("parsed"), dict):
+                        r_rel["parsed"]["width_ms_measured"] = hold_elapsed_ms
+                    if hold_elapsed_ms >= 500.0:
+                        warnings.append(
+                            f"vsys-pwron-hold kept PWRON asserted for ~{hold_elapsed_ms:.0f} ms after Vsys rose "
+                            f"(requested {pwron_ms} ms); >=500-1000 ms can trigger BES PWRKEY long-press / 'Switch to I2C'. "
+                            "Avoid `--no-inprocess` on win_lab_bridge.py so CH9114F release runs in-process (~15 ms)."
+                        )
                 finally:
                     r_safe = self._raw_exec_skill(
                         "ch9114f-gpio",
@@ -1465,10 +1633,13 @@ class HardwareRuntime:
                     )
                     if not r_safe.get("ok"):
                         warnings.append("CRITICAL: PWRON Hi-Z release in finally failed; pin state UNSAFE_UNKNOWN.")
+                if r_hold.get("ok") and r_pow.get("ok") and r_rel.get("ok") and post_boot_wait_ms > 0:
+                    time.sleep(post_boot_wait_ms / 1000.0)
                 timing = extract_physical_timing(requested_pwron_ms=pwron_ms, pwron_command_result=r_rel)
                 out = {
                     "ok": bool(r_hold.get("ok") and r_pow.get("ok") and r_rel.get("ok")),
                     "boot_mode": boot_mode,
+                    "post_boot_wait_ms": post_boot_wait_ms,
                     "power": r_pow,
                     "pwron_boot": {"ok": bool(r_hold.get("ok") and r_rel.get("ok")), "hold": r_hold, "release": r_rel},
                     "physical_timing": timing,
@@ -1503,10 +1674,13 @@ class HardwareRuntime:
                 timeout=15.0,
                 hold_lock=False,
             )
+            if r_pow.get("ok") and r_pk.get("ok") and post_boot_wait_ms > 0:
+                time.sleep(post_boot_wait_ms / 1000.0)
             timing = extract_physical_timing(requested_pwron_ms=pwron_ms, pwron_command_result=r_pk)
             out = {
                 "ok": bool(r_pow.get("ok") and r_pk.get("ok")),
                 "boot_mode": boot_mode,
+                "post_boot_wait_ms": post_boot_wait_ms,
                 "power": r_pow,
                 "pwron_boot": r_pk,
                 "physical_timing": timing,
@@ -1534,6 +1708,7 @@ class HardwareRuntime:
         Supports `vsys-pwron`, `vsys-pwron-hold`, and `power-only`.
         """
         self._check_not_emergency()
+        self.supervisor.touch_activity(source="boot-log", run_id=run_id)
         self.policy.check_approval("power")
         self._validate_lease_context(lease_ctx, is_read_only=False)
 
@@ -1694,6 +1869,7 @@ class HardwareRuntime:
                             cycle_off_ms=0,
                             timeout=25.0,
                         )
+                        t_vsys_up = time.monotonic()
                         steps.append({"step": "ppk2_power_hold_on", "result": r_on})
                         time.sleep(pwron_ms / 1000.0)
                         r_rel = self._raw_exec_skill(
@@ -1702,8 +1878,22 @@ class HardwareRuntime:
                             timeout=10.0,
                             hold_lock=False,
                         )
+                        hold_elapsed_ms = round((time.monotonic() - t_vsys_up) * 1000.0, 2)
+                        if isinstance(r_rel.get("parsed"), dict):
+                            r_rel["parsed"]["width_ms_measured"] = hold_elapsed_ms
+                        if hold_elapsed_ms >= 500.0:
+                            warnings.append(
+                                f"vsys-pwron-hold kept PWRON asserted for ~{hold_elapsed_ms:.0f} ms after Vsys rose "
+                                f"(requested {pwron_ms} ms); >=500-1000 ms can trigger BES PWRKEY long-press / 'Switch to I2C'. "
+                                "Avoid `--no-inprocess` on win_lab_bridge.py so CH9114F release runs in-process (~15 ms)."
+                            )
                         steps.append({"step": "pwron_release_hiz", "result": r_rel})
-                        pwron_res = {"ok": bool(r_hold.get("ok") and r_rel.get("ok")), "hold": r_hold, "release": r_rel}
+                        pwron_res = {
+                            "ok": bool(r_hold.get("ok") and r_rel.get("ok")),
+                            "width_ms_measured": hold_elapsed_ms,
+                            "hold": r_hold,
+                            "release": r_rel,
+                        }
                         t_peek.join(timeout=duration + 30.0)
                     else:
                         t_peek = threading.Thread(target=_run_peek_hold, daemon=True)
@@ -1867,6 +2057,7 @@ class HardwareRuntime:
         lease_ctx: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._check_not_emergency()
+        self.supervisor.touch_activity(source="ppk2-capture", run_id=run_id)
         self.policy.check_approval("ppk2-capture")
         self._validate_lease_context(lease_ctx, is_read_only=False)
 
@@ -1891,13 +2082,44 @@ class HardwareRuntime:
         pwron_ms = int(cfg.get("pwron_ms", self.board_profile["gpio_control"]["pwron"]["default_ms"]))
         pwron_delay_ms = int(cfg.get("pwron_delay_ms", self.board_profile["gpio_control"]["pwron"]["capture_delay_after_vsys_ms"]))
         build_variant = str(cfg.get("build_variant", "release"))
+        mc_eff = dict(self.board_profile.get("measurement_contract") or {})
+        if cfg.get("scenario"):
+            mc_eff["scenario"] = str(cfg["scenario"])
+        if cfg.get("post_boot_wait_ms") is not None:
+            mc_eff["post_boot_settle_ms"] = float(cfg["post_boot_wait_ms"])
+        if cfg.get("ready_log_pattern") is not None:
+            mc_eff["ready_log_pattern"] = str(cfg["ready_log_pattern"])
+        scenario, post_boot_settle_ms = resolve_post_boot_settle_ms(mc_eff)
+        ready_log_pattern = mc_eff.get("ready_log_pattern")
         warnings: list[str] = []
+        if (
+            scenario == "noapp_test"
+            and cfg.get("post_boot_wait_ms") is not None
+            and float(cfg["post_boot_wait_ms"]) < NOAPP_TEST_MIN_POST_BOOT_SETTLE_MS
+        ):
+            warnings.append(
+                f"noapp_test requires >= {NOAPP_TEST_MIN_POST_BOOT_SETTLE_MS:.0f} ms post-boot settle; "
+                f"clamped requested {cfg['post_boot_wait_ms']} ms to {post_boot_settle_ms:.0f} ms."
+            )
         if pwron_pin:
             pwron_pin = self.policy.validate_gpio_pin(pwron_pin)
-            warnings = self.policy.validate_pwron_ms(pwron_ms)
+            warnings.extend(self.policy.validate_pwron_ms(pwron_ms))
             # vsys-pwron-hold requires Vsys OFF at measurement start so PWRON is asserted before ramp
             if boot_mode == "vsys-pwron-hold" and power_on_after_ms is None:
                 power_on_after_ms = 200.0
+
+        boot_offset_ms = 0.0
+        if pwron_pin:
+            boot_offset_ms = max(0.0, float(power_on_after_ms or 0.0)) + max(0.0, float(pwron_ms))
+            if boot_mode != "vsys-pwron-hold":
+                boot_offset_ms += max(0.0, float(pwron_delay_ms))
+        recommended_steady_start_ms = round(boot_offset_ms + post_boot_settle_ms, 2)
+        if duration * 1000.0 <= recommended_steady_start_ms:
+            warnings.append(
+                f"Capture duration ({duration * 1000.0:.0f} ms) does not exceed boot + post_boot_settle_ms "
+                f"({recommended_steady_start_ms:.0f} ms for scenario='{scenario}'); extend --duration so steady-state "
+                "power is measured strictly AFTER post-boot stabilization."
+            )
 
         op_rec, is_replay = self.ledger.begin(
             operation="ppk2-capture",
@@ -1946,10 +2168,15 @@ class HardwareRuntime:
 
         cap_timeout = duration + 45.0
         results_dir = self.workdir / "Results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        if "--out-dir" not in cap_cmd:
+            cap_cmd.extend(["--out-dir", str(results_dir / PPK2_LATEST_DIRNAME)])
 
         with self._hw_lock:
             pwron_res: dict[str, Any] | None = None
             trigger_source = "not_requested"
+            # Full-replacement PPK2 session: clear previous PPK2_* dirs before starting capture
+            self._clear_ppk2_sessions()
 
             if pwron_pin:
                 existing_sessions = (
@@ -2035,9 +2262,12 @@ class HardwareRuntime:
                 t_cap.join(timeout=cap_timeout + 15.0)
                 cap_res = cap_holder.get("res", {"ok": False, "error": "Capture thread did not complete before timeout"})
             else:
+                if power == "unchanged" and cfg.get("post_boot_wait_ms") is not None and float(cfg["post_boot_wait_ms"]) > 0:
+                    time.sleep(max(post_boot_settle_ms, float(cfg["post_boot_wait_ms"])) / 1000.0)
                 cap_res = self._raw_exec_skill("ppk2-debug", cap_cmd, timeout=cap_timeout, hold_lock=False)
 
             self.supervisor.note_power_state(energized=keep_power, vdd_mv=vdd_mv, mode=mode)
+            self._consolidate_latest_ppk2_session(cap_res.get("parsed"))
 
             ana_res: dict[str, Any] | None = None
             inline_analysis = (
@@ -2107,6 +2337,13 @@ class HardwareRuntime:
             out: dict[str, Any] = {
                 "ok": overall_ok,
                 "boot_mode": boot_mode if pwron_pin else None,
+                "post_boot_settle": {
+                    "scenario": scenario,
+                    "min_post_boot_settle_ms": post_boot_settle_ms,
+                    "recommended_steady_start_ms": recommended_steady_start_ms,
+                    "ready_log_pattern": ready_log_pattern,
+                    "ask_user_wait_or_log_marker": scenario in ("ibrt", "complex"),
+                },
                 "capture": cap_res,
                 "pwron_boot": pwron_res,
                 "pwron_trigger_source": trigger_source,
@@ -2127,14 +2364,20 @@ class HardwareRuntime:
             self.ledger.finish(op_rec["operation_id"], state="SUCCEEDED" if overall_ok else "FAILED", result=out)
             return out
 
-    def safe_shutdown(self, *, vdd_mv: int | None = None, mode: str | None = None) -> dict[str, Any]:
+    def safe_shutdown(
+        self,
+        *,
+        vdd_mv: int | None = None,
+        mode: str | None = None,
+        ch9114f_port: str | None = None,
+    ) -> dict[str, Any]:
         """Explicit Stage 6 / cleanup safe power-off + GPIO Hi-Z release with honest status."""
         if vdd_mv is not None:
             self.supervisor._last_vdd_mv = vdd_mv
         if mode is not None:
             self.supervisor._last_power_mode = mode
         with self._hw_lock:
-            gpio_res = self._emergency_gpio_hiz()
+            gpio_res = self._emergency_gpio_hiz(ch9114f_port)
             pwr_res = self._emergency_power_off()
         safe_ok = bool(gpio_res.get("ok") and pwr_res.get("ok"))
         return {

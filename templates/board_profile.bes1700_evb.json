@@ -110,6 +110,9 @@
     "expected_fw_version_pattern": null
   },
   "measurement_contract": {
+    "scenario": "noapp_test",
+    "post_boot_settle_ms": 500.0,
+    "ready_log_pattern": null,
     "warmup_ms": 500.0,
     "duration_s": 5.0,
     "recommended_duration_s": 9.0,
